@@ -28,8 +28,9 @@ test('session commands create and inspect media sessions', async () => {
     const media = new FakeMediaController();
     const commands = new SessionCommandHandler(new CallRegistry(), fakeGateway, media);
 
-    const created = await commands.execute('session.create', { callId: 'call-1' });
+    const created = await commands.execute('session.create', { callId: 'call-1', backendId: 'bridge-2' });
     assert.deepEqual(created, media.session);
+    assert.deepEqual(media.calls, [['createSession', { callId: 'call-1', backendId: 'bridge-2', ownerConnectionId: undefined }]]);
 
     const fetched = await commands.execute('session.get', { sessionId: 'media-session-1' });
     assert.deepEqual(fetched, media.session);
@@ -529,7 +530,10 @@ class FakeMediaController implements GatewayMediaController {
 
     list = () => [this.session];
     get = (sessionId: string) => (sessionId === this.session.sessionId ? this.session : undefined);
-    createSession = async () => this.session;
+    createSession = async (params?: { callId?: string; backendId?: string }) => {
+        this.calls.push(['createSession', params]);
+        return this.session;
+    };
     destroySession = async () => {};
     createWebrtcOffer = async (sessionId: string, params?: { direction?: string }) => {
         this.calls.push(['createWebrtcOffer', sessionId, params]);
