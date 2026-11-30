@@ -145,7 +145,7 @@ never answered the invite receives nothing further.
 
 Sessions:
 
-- `session.create`
+- `session.create` accepts optional `callId` and `backendId`. Use `backendId` to allocate on the instance that owns an existing media session. If `callId` already has a backend pin, both must identify the same instance.
 - `session.get`
 - `session.list`
 - `session.delete`

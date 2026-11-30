@@ -408,7 +408,7 @@ function requestFields(method: string): readonly string[] {
         'route.register': ['routes'],
         'session.get': ['sessionId'],
         'session.delete': ['sessionId', 'reason', 'headers'],
-        'session.create': ['callId'],
+        'session.create': ['callId', 'backendId'],
         'sip.createOutbound': ['requestUri', 'sdp', 'headers', 'receiverUrl', 'callingNumber', 'callingName', 'proxy', 'outboundAttemptId', 'auth'],
         'sip.transfer': ['sessionId', 'mediaSessionId', 'requestUri', 'transferId', 'headers', 'callingNumber', 'callingName', 'proxy', 'auth'],
         'sip.cancelOutbound': ['outboundAttemptId'],

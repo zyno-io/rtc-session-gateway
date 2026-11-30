@@ -140,9 +140,11 @@ export class SessionCommandHandler {
     private async createMediaSession(params: unknown, context: CommandContext) {
         const body = optionalObject(params);
         const callId = optionalString(body.callId, 'callId');
+        const backendId = optionalString(body.backendId, 'backendId');
         if (!callId || !this.registry.hasCallOrReservation(callId)) this.lifecycle?.assertAccepting();
         return this.requireMedia().createSession({
             callId,
+            ...(backendId ? { backendId } : {}),
             ownerConnectionId: context.controlConnectionId
         });
     }
