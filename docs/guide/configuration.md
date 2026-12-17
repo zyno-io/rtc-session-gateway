@@ -100,18 +100,23 @@ Dynamic WebSocket route registration is preferred for applications that need con
 
 ## Cross-cluster admission and discovery
 
-| Variable                              | Default                        | Behavior                                                                                    |
-| ------------------------------------- | ------------------------------ | ------------------------------------------------------------------------------------------- |
-| `RTC_ENDPOINTS_FILE`                  | unset                          | Catalog v2 with independently expiring signaling and media sections.                        |
-| `RTPBRIDGE_ENDPOINTS_ALLOW_PLAINTEXT` | `false`                        | Permit WS/HTTP media catalog endpoints for development. Native control always requires WSS. |
-| `RTPBRIDGE_REQUIRED`                  | `false`                        | Require admitting media capacity for readiness and new-call admission.                      |
-| `ROUTES_REQUIRED`                     | `false`                        | Require a registered/static application route for readiness and new-call admission.         |
-| `SIP_ALLOWED_DOMAINS_JSON`            | Unset                          | Exact inbound Request-URI hosts admitted before user matching; others receive 404.          |
-| `COTURN_URLS_JSON`                    | Unset                          | Explicit deployment-wide ICE URLs; backend catalog URLs take precedence.                    |
+| Variable                              | Default | Behavior                                                                                    |
+| ------------------------------------- | ------- | ------------------------------------------------------------------------------------------- |
+| `RTC_ENDPOINTS_FILE`                  | unset   | Catalog v2 with independently expiring signaling and media sections.                        |
+| `RTPBRIDGE_ENDPOINTS_ALLOW_PLAINTEXT` | `false` | Permit WS/HTTP media catalog endpoints for development. Native control always requires WSS. |
+| `RTPBRIDGE_REQUIRED`                  | `false` | Require admitting media capacity for readiness and new-call admission.                      |
+| `ROUTES_REQUIRED`                     | `false` | Require a registered/static application route for readiness and new-call admission.         |
+| `SIP_ALLOWED_DOMAINS_JSON`            | Unset   | Exact inbound Request-URI hosts admitted before user matching; others receive 404.          |
+| `COTURN_URLS_JSON`                    | Unset   | Explicit deployment-wide ICE URLs; backend catalog URLs take precedence.                    |
+| `COTURN_TLS_HOSTNAMES_JSON`           | Unset   | Map of advertised rtpbridge IPv4 addresses to the corresponding coturn TLS hostnames.       |
 
 See [cross-cluster deployment](./cross-cluster.md) for the catalog, lifecycle and
-deployment boundary. TLS TURN needs an explicit URL matching its certificate; the
-gateway does not derive a TURN hostname.
+deployment boundary. With a TURN secret and no explicit URLs, RTC uses the
+selected rtpbridge's advertised IPv4 address for STUN and for TURN over UDP
+and TCP. An entry such as `{"203.0.113.10":"turn-10.example.net"}` also supplies
+`turns:turn-10.example.net:443?transport=tcp` for sessions on that address. Each
+hostname must resolve to the mapped address and match the coturn certificate.
+An address without a mapping still has STUN and TURN on port 3478.
 
 The first `SIP_ALLOWED_DOMAINS_JSON` entry is also the host of the `From` URI
 built from `callingNumber` on outbound calls; without it the host is `rtc.invalid`.

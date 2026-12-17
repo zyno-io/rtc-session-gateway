@@ -1,3 +1,5 @@
+import { isIP } from 'node:net';
+
 import { parseRoutesJson, parseAllowedSipDomains, RouteConfig } from './routing';
 import { addressRange, type AddressRange } from './firewall-address';
 import { discoveryService } from './dns-endpoints';
@@ -41,6 +43,7 @@ export interface GatewayConfig {
     SIP_ALLOWED_DOMAINS?: string[];
     SIP_SHARED_MEDIA_HANDOFF_PEER_CIDRS?: AddressRange[];
     COTURN_URLS?: string[];
+    COTURN_TLS_HOSTNAMES?: Readonly<Record<string, string>>;
     COTURN_AUTH_SECRET?: string;
     COTURN_CREDENTIAL_TTL_SECONDS: number;
     RECORDINGS_PATH: string;
@@ -75,6 +78,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig 
     if (mediaAlias && !(fileService && env.RTPBRIDGE_TLS_SERVERNAME && env.RTPBRIDGE_TLS_CA_FILE && env.RTPBRIDGE_AUTH_HMAC_SECRET_FILE))
         throw new Error('Media DNS requires the file Service, TLS identity and control HMAC');
     const iceUrls = env.COTURN_URLS_JSON ? parseIceUrls(JSON.parse(env.COTURN_URLS_JSON)) : undefined;
+    const tlsHostnames = readCoturnTlsHostnames(env.COTURN_TLS_HOSTNAMES_JSON);
     if (iceUrls?.some(url => url.startsWith('turn')) && !env.COTURN_AUTH_SECRET) throw new Error('TURN URLs require COTURN_AUTH_SECRET');
     return {
         SIP_FIREWALL: loadFirewallConfig(env),
@@ -113,6 +117,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig 
         SIP_ALLOWED_DOMAINS: parseAllowedSipDomains(env.SIP_ALLOWED_DOMAINS_JSON),
         SIP_SHARED_MEDIA_HANDOFF_PEER_CIDRS: readHandoffPeerCidrs(env.SIP_SHARED_MEDIA_HANDOFF_PEER_CIDRS),
         COTURN_URLS: iceUrls,
+        COTURN_TLS_HOSTNAMES: tlsHostnames,
         COTURN_AUTH_SECRET: env.COTURN_AUTH_SECRET || undefined,
         COTURN_CREDENTIAL_TTL_SECONDS: readPositiveInteger(env.COTURN_CREDENTIAL_TTL_SECONDS, 86_400, 'COTURN_CREDENTIAL_TTL_SECONDS'),
         RECORDINGS_PATH: env.RECORDINGS_PATH || '/var/lib/rtpbridge/recordings',
@@ -121,6 +126,21 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig 
         EVENT_HTTP_TIMEOUT_MS: readPositiveInteger(env.EVENT_HTTP_TIMEOUT_MS, 15_000, 'EVENT_HTTP_TIMEOUT_MS'),
         ROUTES: parseRoutesJson(env.ROUTES_JSON)
     };
+}
+
+function readCoturnTlsHostnames(value: string | undefined): Record<string, string> | undefined {
+    if (!value) return;
+    const error = 'COTURN_TLS_HOSTNAMES_JSON must map IPv4 addresses to TLS hostnames';
+    const parsed: unknown = JSON.parse(value);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error(error);
+
+    const hostnames: Record<string, string> = {};
+    for (const [address, hostname] of Object.entries(parsed as Record<string, unknown>)) {
+        if (isIP(address) !== 4 || typeof hostname !== 'string' || hostname.length > 253 || isIP(hostname)) throw new Error(error);
+        if (!hostname.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label))) throw new Error(error);
+        hostnames[address] = hostname;
+    }
+    return hostnames;
 }
 
 function readHandoffPeerCidrs(value: string | undefined): AddressRange[] | undefined {
