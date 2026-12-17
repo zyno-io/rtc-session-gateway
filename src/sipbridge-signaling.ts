@@ -18,6 +18,7 @@ import {
 import {
     Command,
     ContextSnapshot,
+    ContextSnapshot_Kind,
     ContextRetirementProof_Reason,
     DialogEvent,
     DialogEvent_Kind,
@@ -84,7 +85,8 @@ export class NativeOperationError extends Error {
          */
         readonly dialogGone = false,
         /** True when the error is the outcome of a COMPLETED command (the peer's final or its timeout), not a local refusal. */
-        readonly completed = false
+        readonly completed = false,
+        readonly sipCallId?: string
     ) {
         super(message);
     }
@@ -157,6 +159,8 @@ interface Context {
      */
     answerIsSdp?: boolean;
     finalResponse?: SipMessage;
+    /** A final INVITE failure may arrive before the outbound open result. */
+    outboundSetupFailure?: NativeOperationError;
 }
 /** sipbridge's own rule for an SDP body: one Content-Type header whose media type is application/sdp (parameters allowed). */
 export function messageCarriesSdp(message: { body: Uint8Array; headers: { name: string; value: string }[] }) {
@@ -817,6 +821,21 @@ export class SipbridgeSignaling extends EventEmitter {
             // The terminal flag is set in the same synchronous turn as the snapshot update, before the receipt write is
             // awaited, so isEnded never lags the snapshot.
             if (created && terminal) {
+                if (event.kind === DialogEvent_Kind.FAILED && event.snapshot.kind === ContextSnapshot_Kind.UAC && !event.snapshot.answered) {
+                    const status = event.message?.status ?? 0;
+                    const rejected = event.message?.method === 'INVITE' && status >= 300 && status <= 699;
+                    const callId = event.snapshot.callId;
+                    const sipCallId = /^[a-z0-9_-]{1,128}@sipbridge$/i.test(callId) ? callId : undefined;
+                    state.outboundSetupFailure = new NativeOperationError(
+                        rejected ? `SIP non-success response: ${status}` : event.error || 'SIP call ended',
+                        false,
+                        false,
+                        rejected ? status : 0,
+                        false,
+                        rejected,
+                        sipCallId
+                    );
+                }
                 const reason = event.kind === DialogEvent_Kind.ENDED ? 'bye' : 'terminated';
                 if (state.endTimer) {
                     // Ended earlier by a command result: this event supplies the reason, announced exactly once.
@@ -827,7 +846,7 @@ export class SipbridgeSignaling extends EventEmitter {
                     state.ended = true;
                     state.retiredAt = Date.now();
                     this.trimTombstones();
-                    state.deferred?.reject(new NativeOperationError(event.error || 'SIP call ended'));
+                    state.deferred?.reject(state.outboundSetupFailure ?? new NativeOperationError(event.error || 'SIP call ended'));
                     state.dialog?.emit('ended', reason);
                     if (state.credentials) this.credentials.delete(state.credentials.id);
                 }
@@ -1211,14 +1230,13 @@ export class SipbridgeSignaling extends EventEmitter {
                         }
                     }
                 }
-                if (state.ended) throw new NativeOperationError('Outbound call ended');
+                if (state.ended) throw state.outboundSetupFailure ?? new NativeOperationError('Outbound call ended');
                 // An answer first seen from a snapshot waits for the answered event, which classifies its body; the setup
                 // deadline below bounds that wait.
                 if (state.snapshot.answered && state.answerIsSdp !== undefined) {
                     state.dialog ??= new NativeDialog(state, this);
                     return state.dialog;
                 }
-                if (state.ended) throw new NativeOperationError('Outbound call ended');
                 state.deferred ??= Promise.withResolvers<NativeDialog>();
                 const timer = setTimeout(() => state!.deferred?.reject(new NativeOperationError('Outbound setup deadline', true)), 40000);
                 try {

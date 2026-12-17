@@ -55,7 +55,7 @@ SIP:
 - `sip.transfer`
 - `sip.bye`
 
-`sip.createOutbound` accepts optional SIP digest credentials as `auth: { "username": "...", "password": "..." }`. Both fields are required when `auth` is present. A caller can also supply `outboundAttemptId`; while dialog creation is pending, `sip.cancelOutbound` can send a SIP CANCEL for that ID from the same control connection.
+`sip.createOutbound` accepts optional SIP digest credentials as `auth: { "username": "...", "password": "..." }`. Both fields are required when `auth` is present. A caller can also supply `outboundAttemptId`; while dialog creation is pending, `sip.cancelOutbound` can send a SIP CANCEL for that ID from the same control connection. When a downstream SIP peer rejects the INVITE, the `CONFLICT` error message includes its numeric SIP status when available.
 
 ### External SIP handoff
 
