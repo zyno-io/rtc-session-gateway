@@ -117,6 +117,15 @@ The contract receipt in `dependencies/` pins the schema distributed by sipbridge
 the generated bindings matching its published receipt. The wire field `hello.controller`
 names the calling application process; it does not identify an external service.
 
+An explicit ICE URL list in the selected media backend's catalog entry takes
+precedence over the deployment-wide list. When neither list is set and TURN
+credentials are configured, RTC asks the session's selected rtpbridge for its
+advertised IPv4 media address. RTC issues STUN and TURN URLs for that address
+and adds a TLS TURN URL if the deployment supplies a certificate hostname
+for that same address. ICE restarts refresh credentials through the same
+pinned media client. A TLS hostname must resolve to its mapped address and
+match the coturn certificate.
+
 ## Evidence
 
 Unit tests cover catalog parsing and the native client's fencing logic. `yarn

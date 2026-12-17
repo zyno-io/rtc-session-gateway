@@ -62,7 +62,8 @@ async function run() {
               {
                   authSecret: Config.COTURN_AUTH_SECRET,
                   credentialTtlSeconds: Config.COTURN_CREDENTIAL_TTL_SECONDS,
-                  urls: Config.COTURN_URLS
+                  urls: Config.COTURN_URLS,
+                  tlsHostnames: Config.COTURN_TLS_HOSTNAMES
               },
               lifecycle,
               Config.RECORDING_PATH_PREFIX

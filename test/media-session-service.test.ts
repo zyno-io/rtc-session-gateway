@@ -118,7 +118,8 @@ test('media session ICE configuration follows each newly selected rtpbridge back
     const clientB = new FakeRtpbridgeClient('media-session-b', 'rtpbridge-1', ['108.85.76.233']);
     const service = new MediaSessionService(new FakeMediaServerManager(clientA, clientB) as any, '/recordings', undefined, 10_000, {
         authSecret: 'turn-secret',
-        credentialTtlSeconds: 86_400
+        credentialTtlSeconds: 86_400,
+        tlsHostnames: { '108.85.76.234': 'turn-a.example.net', '108.85.76.233': 'turn-b.example.net' }
     });
 
     const first = await service.createSession();
@@ -131,6 +132,19 @@ test('media session ICE configuration follows each newly selected rtpbridge back
             ['rtpbridge-1', '108.85.76.233']
         ]
     );
+    assert.deepEqual(first.iceConfiguration?.servers[1]?.urls, [
+        'turn:108.85.76.234:3478?transport=udp',
+        'turn:108.85.76.234:3478?transport=tcp',
+        'turns:turn-a.example.net:443?transport=tcp'
+    ]);
+    assert.deepEqual(replacement.iceConfiguration?.servers[1]?.urls, [
+        'turn:108.85.76.233:3478?transport=udp',
+        'turn:108.85.76.233:3478?transport=tcp',
+        'turns:turn-b.example.net:443?transport=tcp'
+    ]);
+    await service.createWebrtcOffer(replacement.sessionId);
+    const restarted = await service.restartIce('webrtc-1');
+    assert.deepEqual(restarted.iceConfiguration?.servers[1]?.urls, replacement.iceConfiguration?.servers[1]?.urls);
 });
 
 test('media session setup fails closed when rtpbridge reports an invalid coturn media IP', async () => {
@@ -1322,12 +1336,13 @@ class FakeRtpbridgeClient extends EventEmitter {
 }
 
 test('explicit TURN URLs use configured certificates and backend URLs override the global default', async () => {
-    const client = new FakeRtpbridgeClient('external-turn', 'rtpbridge-0', ['2001:db8::1']);
+    const client = new FakeRtpbridgeClient('external-turn', 'rtpbridge-0', ['203.0.113.10']);
     client.iceUrls = ['stun:stun.example.net:3478', 'turns:turn.backend.example.net:443?transport=tcp'];
     const service = new MediaSessionService(new FakeMediaServerManager(client) as any, '/recordings', undefined, 1000, {
         authSecret: 'turn-secret',
         credentialTtlSeconds: 3600,
-        urls: ['turns:global.example.net:443?transport=tcp']
+        urls: ['turns:global.example.net:443?transport=tcp'],
+        tlsHostnames: { '203.0.113.10': 'automatic.example.net' }
     });
     const session = await service.createSession({ ownerConnectionId: 'conn-1' });
     assert.deepEqual(session.iceConfiguration?.servers[0], { urls: ['stun:stun.example.net:3478'] });

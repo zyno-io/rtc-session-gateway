@@ -147,6 +147,14 @@ test('media and TURN configuration fail early when required dependencies are omi
     assert.deepEqual(loadConfig({ APP_ENV: 'development', COTURN_URLS_JSON: '["stun:stun.example.net:3478"]' }).COTURN_URLS, [
         'stun:stun.example.net:3478'
     ]);
+    const tlsHostnames = { '203.0.113.10': 'turn.example.net' };
+    assert.deepEqual(
+        loadConfig({ APP_ENV: 'development', COTURN_TLS_HOSTNAMES_JSON: JSON.stringify(tlsHostnames) }).COTURN_TLS_HOSTNAMES,
+        tlsHostnames
+    );
+    for (const invalid of ['[]', '{"example.net":"turn.example.net"}', '{"203.0.113.10":"turn.example.net:443"}']) {
+        assert.throws(() => loadConfig({ APP_ENV: 'development', COTURN_TLS_HOSTNAMES_JSON: invalid }), /COTURN_TLS_HOSTNAMES_JSON/);
+    }
 });
 
 test('catalog v2 independently expires signaling and media and rejects insecure native metadata', async () => {

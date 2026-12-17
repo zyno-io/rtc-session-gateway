@@ -112,7 +112,12 @@ export class MediaSessionService implements GatewayMediaController {
         private recordingsPath = '/var/lib/rtpbridge/recordings',
         private eventPublisher?: MediaEventPublisher,
         private recordingHttpTimeoutMs = 10_000,
-        private turnConfig?: { authSecret?: string; credentialTtlSeconds: number; urls?: string[] },
+        private turnConfig?: {
+            authSecret?: string;
+            credentialTtlSeconds: number;
+            urls?: string[];
+            tlsHostnames?: Readonly<Record<string, string>>;
+        },
         private lifecycle?: GatewayLifecycle,
         private recordingPathPrefix?: string
     ) {}
@@ -269,10 +274,12 @@ export class MediaSessionService implements GatewayMediaController {
         const backendId = client.backendId ?? client.backendHost ?? mediaIp ?? '';
         const expiresAtSeconds = Math.floor(Date.now() / 1000) + (this.turnConfig?.credentialTtlSeconds ?? 86400);
         const username = String(expiresAtSeconds) + ':rtc-session-' + sessionId;
+        const tlsHostname = mediaIp && this.turnConfig?.tlsHostnames?.[mediaIp];
         const urls = configuredUrls ?? [
             'stun:' + mediaIp + ':3478',
             'turn:' + mediaIp + ':3478?transport=udp',
-            'turn:' + mediaIp + ':3478?transport=tcp'
+            'turn:' + mediaIp + ':3478?transport=tcp',
+            ...(tlsHostname ? [`turns:${tlsHostname}:443?transport=tcp`] : [])
         ];
         const stun = urls.filter(url => url.startsWith('stun:'));
         const turn = urls.filter(url => !url.startsWith('stun:'));
