@@ -406,12 +406,13 @@ export class MediaSessionService implements GatewayMediaController {
         const session = this.requireEndpointInSession(sessionId, params.endpointId);
         this.assertDtmfGatherAvailable(session, params.endpointId, params.sensitive === true);
         let playbackEndpointId: string | undefined;
-        let playbackStopped = false;
+        let playbackRemoval: Promise<void> | undefined;
 
-        const stopPlayback = async () => {
-            if (!playbackEndpointId || playbackStopped) return;
-            playbackStopped = true;
-            await this.removeTrackedEndpoint(session, playbackEndpointId).catch(() => undefined);
+        const stopPlayback = () => {
+            if (playbackEndpointId) {
+                playbackRemoval ??= this.removeTrackedEndpoint(session, playbackEndpointId).catch(() => undefined);
+            }
+            return playbackRemoval;
         };
 
         const gather = async (input?: RtpbridgeDtmfReceiver) => {
@@ -466,9 +467,16 @@ export class MediaSessionService implements GatewayMediaController {
                 }
                 if (stopRequested) await stopPlayback();
                 const result = await collection.result;
+                if (input) {
+                    await stopPlayback();
+                    if (collection.wasCancelled() || session.destroying || !session.endpoints.has(params.endpointId)) {
+                        return { digits: '', reason: 'cancelled' as const, playbackEndpointId };
+                    }
+                }
                 return { ...result, playbackEndpointId };
             } finally {
                 collection?.cancel();
+                collection?.release();
                 await stopPlayback();
             }
         };
@@ -984,6 +992,7 @@ export class MediaSessionService implements GatewayMediaController {
         let digits = '';
         let timer: NodeJS.Timeout | undefined;
         let finished = false;
+        let cancelled = false;
         let firstDigit = true;
 
         const cleanup = () => {
@@ -996,7 +1005,7 @@ export class MediaSessionService implements GatewayMediaController {
                 session.client.off('dtmf', onDtmf);
             }
             if (hooks.resetTimeoutOn) session.client.removeListener(hooks.resetTimeoutOn.event, onTimeoutReset);
-            release();
+            if (!hooks.waitForPlayback) release();
         };
 
         const finish = (reason: GatherResult['reason']) => {
@@ -1051,6 +1060,7 @@ export class MediaSessionService implements GatewayMediaController {
         };
 
         const cancel = () => {
+            cancelled = true;
             if (input) digits = '';
             finish('cancelled');
         };
@@ -1064,7 +1074,7 @@ export class MediaSessionService implements GatewayMediaController {
         if (hooks.resetTimeoutOn) session.client.on(hooks.resetTimeoutOn.event, onTimeoutReset);
         if (input?.closed.aborted) cancel();
         else if (!hooks.waitForPlayback) startTimeout();
-        return { result, cancel, startTimeout, resetTimeout };
+        return { result, cancel, release, startTimeout, resetTimeout, wasCancelled: () => cancelled };
     }
 
     private async waitForLeaveMessageTerminator(

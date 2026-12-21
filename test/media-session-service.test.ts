@@ -209,22 +209,26 @@ test('protected playAndGather isolates the prompt and reads only private DTMF un
     assert.equal(publisher.events.length, 1);
 });
 
-test('protected playAndGather cancels while prompt creation is pending', async () => {
+test('protected playAndGather cancels a completed digit while prompt creation and participant removal are pending', async () => {
     const client = new FakeRtpbridgeClient();
     const service = new MediaSessionService(new FakeMediaServerManager(client) as any);
     const playbackCreated = Promise.withResolvers<void>();
     client.fileCreation = playbackCreated.promise;
+    const participantRemoved = Promise.withResolvers<void>();
+    client.rtpRemoval = participantRemoved.promise;
     await service.createSession();
     await service.createRtpOffer('media-session-1');
 
-    const gather = service.playAndGather('media-session-1', { endpointId: 'rtp-1', source: 'prompt.wav', sensitive: true });
+    const gather = service.playAndGather('media-session-1', { endpointId: 'rtp-1', source: 'prompt.wav', sensitive: true, numDigits: 1 });
     await new Promise(resolve => setImmediate(resolve));
     assert.deepEqual(client.protectedOperations, ['open', 'start', 'play']);
     client.privateDigits.emit('digit', '4');
-    await service.stopMedia('rtp-1');
+    const removal = service.stopMedia('rtp-1');
     playbackCreated.resolve();
 
     assert.deepEqual(await gather, { digits: '', reason: 'cancelled', playbackEndpointId: 'file-1' });
+    participantRemoved.resolve();
+    await removal;
     assert.deepEqual(client.removedEndpoints, ['rtp-1', 'file-1']);
     assert.equal(client.privateDigits.listenerCount('digit'), 0);
 });
@@ -1286,6 +1290,7 @@ class FakeRtpbridgeClient extends EventEmitter {
     bridgeSessionStarted?: () => void;
     fileSources: string[] = [];
     fileCreation?: Promise<void>;
+    rtpRemoval?: Promise<void>;
 
     constructor(
         private sessionId = 'media-session-1',
@@ -1347,6 +1352,7 @@ class FakeRtpbridgeClient extends EventEmitter {
 
     async removeEndpoint(endpointId: string) {
         this.removedEndpoints.push(endpointId);
+        if (endpointId === 'rtp-1' && this.rtpRemoval) await this.rtpRemoval;
     }
 
     async injectDtmf(endpointId: string, digit: string) {
