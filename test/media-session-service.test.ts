@@ -181,6 +181,8 @@ test('protected playAndGather isolates the prompt and reads only private DTMF un
     const client = new FakeRtpbridgeClient();
     const publisher = new FakePublisher();
     const service = new MediaSessionService(new FakeMediaServerManager(client) as any, '/recordings', publisher);
+    const playbackCreated = Promise.withResolvers<void>();
+    client.fileCreation = playbackCreated.promise;
 
     await service.createSession({ ownerConnectionId: 'conn-1' });
     await service.createRtpOffer('media-session-1');
@@ -198,12 +200,56 @@ test('protected playAndGather isolates the prompt and reads only private DTMF un
     client.emit('dtmf', { endpointId: 'rtp-1', digit: '8' });
     client.emit('rtpbridge.event', { event: 'dtmf', data: { endpointId: 'rtp-1', digit: '8' } });
     client.privateDigits.emit('digit', '4');
+    playbackCreated.resolve();
     client.privateDigits.emit('digit', '5');
 
     assert.deepEqual(await promise, { digits: '45', reason: 'digits', playbackEndpointId: 'file-1' });
     assert.deepEqual(client.protectedOperations, ['open', 'start', 'play', 'stop', 'drained', 'close']);
     assert.equal((publisher.events[0].event.data as any).data.digit, '~');
     assert.equal(publisher.events.length, 1);
+});
+
+test('protected playAndGather cancels while prompt creation is pending', async () => {
+    const client = new FakeRtpbridgeClient();
+    const service = new MediaSessionService(new FakeMediaServerManager(client) as any);
+    const playbackCreated = Promise.withResolvers<void>();
+    client.fileCreation = playbackCreated.promise;
+    await service.createSession();
+    await service.createRtpOffer('media-session-1');
+
+    const gather = service.playAndGather('media-session-1', { endpointId: 'rtp-1', source: 'prompt.wav', sensitive: true });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(client.protectedOperations, ['open', 'start', 'play']);
+    client.privateDigits.emit('digit', '4');
+    await service.stopMedia('rtp-1');
+    playbackCreated.resolve();
+
+    assert.deepEqual(await gather, { digits: '', reason: 'cancelled', playbackEndpointId: 'file-1' });
+    assert.deepEqual(client.removedEndpoints, ['rtp-1', 'file-1']);
+    assert.equal(client.privateDigits.listenerCount('digit'), 0);
+});
+
+test('protected playAndGather uses an early prompt-finished event', { timeout: 2000 }, async () => {
+    const client = new FakeRtpbridgeClient();
+    const service = new MediaSessionService(new FakeMediaServerManager(client) as any);
+    const playbackCreated = Promise.withResolvers<void>();
+    client.fileCreation = playbackCreated.promise;
+    await service.createSession();
+    await service.createRtpOffer('media-session-1');
+
+    const gather = service.playAndGather('media-session-1', {
+        endpointId: 'rtp-1',
+        source: 'prompt.wav',
+        sensitive: true,
+        timeoutMs: 10_000,
+        postPlaybackTimeoutMs: 20
+    });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(client.protectedOperations, ['open', 'start', 'play']);
+    client.emit('endpoint.file.finished', { endpointId: 'file-1' });
+    playbackCreated.resolve();
+
+    assert.deepEqual(await gather, { digits: '', reason: 'timeout', playbackEndpointId: 'file-1' });
 });
 
 test('media session service leaves normal DTMF event values visible', async () => {
@@ -1239,6 +1285,7 @@ class FakeRtpbridgeClient extends EventEmitter {
     bridgeSessionDelay?: Promise<void>;
     bridgeSessionStarted?: () => void;
     fileSources: string[] = [];
+    fileCreation?: Promise<void>;
 
     constructor(
         private sessionId = 'media-session-1',
@@ -1290,6 +1337,7 @@ class FakeRtpbridgeClient extends EventEmitter {
     async createFileEndpoint(_sessionId: string, params: { source: string; protected?: boolean }) {
         if (params.protected) this.protectedOperations.push('play');
         this.fileSources.push(params.source);
+        if (this.fileCreation) await this.fileCreation;
         return { endpointId: 'file-1' };
     }
 

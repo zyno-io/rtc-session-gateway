@@ -398,7 +398,7 @@ export class MediaSessionService implements GatewayMediaController {
     async gather(sessionId: string, params: GatherParams) {
         const session = this.requireEndpointInSession(sessionId, params.endpointId);
         this.assertDtmfGatherAvailable(session, params.endpointId, params.sensitive === true);
-        const gather = (input?: RtpbridgeDtmfReceiver) => this.collectDtmf(session, params, { input });
+        const gather = (input?: RtpbridgeDtmfReceiver) => this.collectDtmf(session, params, { input }).result;
         return params.sensitive ? this.withProtectedInput(session, params.endpointId, false, gather) : gather();
     }
 
@@ -415,6 +415,36 @@ export class MediaSessionService implements GatewayMediaController {
         };
 
         const gather = async (input?: RtpbridgeDtmfReceiver) => {
+            let stopRequested = false;
+            const finishedBeforeReply = new Set<string>();
+            const startGather = (waitForPlayback: boolean) =>
+                this.collectDtmf(session, params, {
+                    input,
+                    waitForPlayback,
+                    onFirstDigit:
+                        params.stopPlaybackOnDigit === false
+                            ? undefined
+                            : () => {
+                                  stopRequested = true;
+                                  return stopPlayback();
+                              },
+                    resetTimeoutOn:
+                        params.postPlaybackTimeoutMs === undefined
+                            ? undefined
+                            : {
+                                  event: 'endpoint.file.finished',
+                                  timeoutMs: params.postPlaybackTimeoutMs,
+                                  matches: event => {
+                                      if (!event.endpointId) return false;
+                                      if (!playbackEndpointId) finishedBeforeReply.add(event.endpointId);
+                                      return event.endpointId === playbackEndpointId;
+                                  }
+                              }
+                });
+
+            // The protected receiver can deliver digits as soon as the backend starts the prompt.
+            let collection = input ? startGather(true) : undefined;
+            collection?.result.catch(() => undefined);
             try {
                 const playback = await session.client.createFileEndpoint(sessionId, {
                     source: params.source,
@@ -424,22 +454,21 @@ export class MediaSessionService implements GatewayMediaController {
                     ...(input ? { protected: true } : {})
                 });
                 playbackEndpointId = playback.endpointId;
-                this.addEndpoint(session, playbackEndpointId, 'file');
+                const tracked = this.addEndpoint(session, playbackEndpointId, 'file');
+                if (input && (!tracked || session.destroying || !session.endpoints.has(params.endpointId))) {
+                    return { digits: '', reason: 'cancelled' as const, playbackEndpointId };
+                }
 
-                const result = await this.collectDtmf(session, params, {
-                    input,
-                    onFirstDigit: params.stopPlaybackOnDigit === false ? undefined : stopPlayback,
-                    resetTimeoutOn:
-                        params.postPlaybackTimeoutMs === undefined
-                            ? undefined
-                            : {
-                                  event: 'endpoint.file.finished',
-                                  timeoutMs: params.postPlaybackTimeoutMs,
-                                  matches: event => event.endpointId === playbackEndpointId
-                              }
-                });
+                collection ??= startGather(false);
+                collection.startTimeout();
+                if (finishedBeforeReply.has(playbackEndpointId) && params.postPlaybackTimeoutMs !== undefined) {
+                    collection.resetTimeout(params.postPlaybackTimeoutMs);
+                }
+                if (stopRequested) await stopPlayback();
+                const result = await collection.result;
                 return { ...result, playbackEndpointId };
             } finally {
+                collection?.cancel();
                 await stopPlayback();
             }
         };
@@ -930,11 +959,12 @@ export class MediaSessionService implements GatewayMediaController {
         if (session.callId) this.mediaServers.unregisterCall(session.callId, session.backendId);
     }
 
-    private async collectDtmf(
+    private collectDtmf(
         session: MediaSessionRecord,
         params: GatherParams,
         hooks: {
             input?: RtpbridgeDtmfReceiver;
+            waitForPlayback?: boolean;
             onFirstDigit?: () => Promise<void> | void;
             resetTimeoutOn?: {
                 event: string;
@@ -942,97 +972,99 @@ export class MediaSessionService implements GatewayMediaController {
                 matches: (event: { endpointId?: string }) => boolean;
             };
         } = {}
-    ): Promise<GatherResult> {
+    ) {
         const numDigits = positiveIntegerOrDefault(params.numDigits, undefined);
         const timeoutMs = positiveIntegerOrDefault(params.timeoutMs, 5_000)!;
         const interDigitTimeoutMs = positiveIntegerOrDefault(params.interDigitTimeoutMs, timeoutMs)!;
         const terminator = params.terminator ?? '#';
-        let cancel: () => void = () => undefined;
+        const { promise: result, resolve, reject } = Promise.withResolvers<GatherResult>();
         const release = this.claimEndpointAction(params.endpointId, 'gather', () => cancel());
 
-        return new Promise<GatherResult>((resolve, reject) => {
-            const input = hooks.input;
-            let digits = '';
-            let timer: NodeJS.Timeout | undefined;
-            let finished = false;
-            let firstDigit = true;
+        const input = hooks.input;
+        let digits = '';
+        let timer: NodeJS.Timeout | undefined;
+        let finished = false;
+        let firstDigit = true;
 
-            const cleanup = () => {
-                if (timer) clearTimeout(timer);
-                if (input) {
-                    input.digits.off('digit', onPrivateDigit);
-                    input.closed.removeEventListener('abort', cancel);
-                    session.client.off('session.protection.faulted', onProtectionFailure);
-                } else {
-                    session.client.off('dtmf', onDtmf);
-                }
-                if (hooks.resetTimeoutOn) session.client.removeListener(hooks.resetTimeoutOn.event, onTimeoutReset);
-                release();
-            };
-
-            const finish = (reason: GatherResult['reason']) => {
-                if (finished) return;
-                finished = true;
-                cleanup();
-                resolve({ digits, reason });
-            };
-
-            const armTimer = (delayMs: number) => {
-                if (timer) clearTimeout(timer);
-                timer = setTimeout(() => finish('timeout'), delayMs);
-            };
-
-            const onTimeoutReset = this.guarded('gather.timeoutReset', (event: { endpointId?: string }) => {
-                if (digits || !hooks.resetTimeoutOn?.matches(event)) return;
-                armTimer(hooks.resetTimeoutOn.timeoutMs);
-            });
-
-            const onDtmf = this.guarded('dtmf', (event: { endpointId?: string; digit?: string }) => {
-                if (event.endpointId !== params.endpointId || !event.digit) return;
-                const digit = event.digit.toUpperCase();
-                if (terminator.includes(digit)) {
-                    finish('terminator');
-                    return;
-                }
-
-                digits += digit;
-                if (firstDigit) {
-                    firstDigit = false;
-                    void hooks.onFirstDigit?.();
-                }
-                if (numDigits && digits.length >= numDigits) {
-                    finish('digits');
-                    return;
-                }
-                armTimer(interDigitTimeoutMs);
-            });
-
-            const onPrivateDigit = (digit: string) => onDtmf({ endpointId: params.endpointId, digit });
-            const onProtectionFailure = () => {
-                if (finished) return;
-                finished = true;
-                cleanup();
-                reject(new MediaUnavailableError('Protected DTMF input was interrupted'));
-            };
-
-            cancel = () => {
-                if (input) digits = '';
-                finish('cancelled');
-            };
+        const cleanup = () => {
+            if (timer) clearTimeout(timer);
             if (input) {
-                input.digits.on('digit', onPrivateDigit);
-                input.closed.addEventListener('abort', cancel, { once: true });
-                session.client.on('session.protection.faulted', onProtectionFailure);
-                if (input.closed.aborted) {
-                    cancel();
-                    return;
-                }
+                input.digits.off('digit', onPrivateDigit);
+                input.closed.removeEventListener('abort', cancel);
+                session.client.off('session.protection.faulted', onProtectionFailure);
             } else {
-                session.client.on('dtmf', onDtmf);
+                session.client.off('dtmf', onDtmf);
             }
-            if (hooks.resetTimeoutOn) session.client.on(hooks.resetTimeoutOn.event, onTimeoutReset);
-            armTimer(timeoutMs);
+            if (hooks.resetTimeoutOn) session.client.removeListener(hooks.resetTimeoutOn.event, onTimeoutReset);
+            release();
+        };
+
+        const finish = (reason: GatherResult['reason']) => {
+            if (finished) return;
+            finished = true;
+            cleanup();
+            resolve({ digits, reason });
+        };
+
+        const armTimer = (delayMs: number) => {
+            if (timer) clearTimeout(timer);
+            timer = setTimeout(() => finish('timeout'), delayMs);
+        };
+
+        const resetTimeout = (delayMs: number) => {
+            if (!finished && !digits) armTimer(delayMs);
+        };
+        const startTimeout = () => {
+            if (!finished && !timer) armTimer(timeoutMs);
+        };
+
+        const onTimeoutReset = this.guarded('gather.timeoutReset', (event: { endpointId?: string }) => {
+            if (hooks.resetTimeoutOn?.matches(event)) resetTimeout(hooks.resetTimeoutOn.timeoutMs);
         });
+
+        const onDtmf = this.guarded('dtmf', (event: { endpointId?: string; digit?: string }) => {
+            if (event.endpointId !== params.endpointId || !event.digit) return;
+            const digit = event.digit.toUpperCase();
+            if (terminator.includes(digit)) {
+                finish('terminator');
+                return;
+            }
+
+            digits += digit;
+            if (firstDigit) {
+                firstDigit = false;
+                void hooks.onFirstDigit?.();
+            }
+            if (numDigits && digits.length >= numDigits) {
+                finish('digits');
+                return;
+            }
+            armTimer(interDigitTimeoutMs);
+        });
+
+        const onPrivateDigit = (digit: string) => onDtmf({ endpointId: params.endpointId, digit });
+        const onProtectionFailure = () => {
+            if (finished) return;
+            finished = true;
+            cleanup();
+            reject(new MediaUnavailableError('Protected DTMF input was interrupted'));
+        };
+
+        const cancel = () => {
+            if (input) digits = '';
+            finish('cancelled');
+        };
+        if (input) {
+            input.digits.on('digit', onPrivateDigit);
+            input.closed.addEventListener('abort', cancel, { once: true });
+            session.client.on('session.protection.faulted', onProtectionFailure);
+        } else {
+            session.client.on('dtmf', onDtmf);
+        }
+        if (hooks.resetTimeoutOn) session.client.on(hooks.resetTimeoutOn.event, onTimeoutReset);
+        if (input?.closed.aborted) cancel();
+        else if (!hooks.waitForPlayback) startTimeout();
+        return { result, cancel, startTimeout, resetTimeout };
     }
 
     private async waitForLeaveMessageTerminator(

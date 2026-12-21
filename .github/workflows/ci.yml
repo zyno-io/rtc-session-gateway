@@ -7,6 +7,10 @@ on:
         required: true
       SIPBRIDGE_REGISTRY_TOKEN:
         required: true
+      RTPBRIDGE_REGISTRY_USERNAME:
+        required: true
+      RTPBRIDGE_REGISTRY_TOKEN:
+        required: true
   push:
     branches:
       - main
@@ -93,23 +97,30 @@ jobs:
           corepack enable
           yarn install --immutable
 
-      - name: Log In To Runtime Registry
+      - name: Log In To Canonical sipbridge Registry
         uses: docker/login-action@v4.4.0
         with:
           registry: gcr.s24.dev
           username: ${{ secrets.SIPBRIDGE_REGISTRY_USERNAME }}
           password: ${{ secrets.SIPBRIDGE_REGISTRY_TOKEN }}
 
+      - name: Select And Verify Native Runtime
+        run: |
+          node scripts/prepare-sipbridge-runtime.mjs
+          node -e 'console.log("SIPBRIDGE_IMAGE=" + require("./dependencies/sipbridge-runtime.json").image)' >> "$GITHUB_ENV"
+
+      - name: Log In To Canonical rtpbridge Registry
+        uses: docker/login-action@v4.4.0
+        with:
+          registry: gcr.s24.dev
+          username: ${{ secrets.RTPBRIDGE_REGISTRY_USERNAME }}
+          password: ${{ secrets.RTPBRIDGE_REGISTRY_TOKEN }}
+
       - name: Pull Qualified rtpbridge Runtime
         run: |
           mkdir -p e2e-artifacts
           printf '%s\n' "$RTPBRIDGE_IMAGE" > e2e-artifacts/rtpbridge-image.txt
           docker pull "$RTPBRIDGE_IMAGE"
-
-      - name: Select And Verify Native Runtime
-        run: |
-          node scripts/prepare-sipbridge-runtime.mjs
-          node -e 'console.log("SIPBRIDGE_IMAGE=" + require("./dependencies/sipbridge-runtime.json").image)' >> "$GITHUB_ENV"
 
       - name: Run Full Stack E2E
         shell: bash
