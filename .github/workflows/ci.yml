@@ -7,6 +7,10 @@ on:
         required: true
       SIPBRIDGE_REGISTRY_TOKEN:
         required: true
+      RTPBRIDGE_REGISTRY_USERNAME:
+        required: true
+      RTPBRIDGE_REGISTRY_TOKEN:
+        required: true
   push:
     branches:
       - main
@@ -77,40 +81,11 @@ jobs:
       COMPOSE_PROJECT_NAME: gateway-e2e-${{ matrix.transport }}
       E2E_SECURE: ${{ matrix.transport == 'secure' && 'true' || 'false' }}
       E2E_ARTIFACTS_DIR: e2e-artifacts
-      RTPBRIDGE_IMAGE: rtc-session-gateway-rtpbridge-e2e:ci
+      # Use the qualified deployment build for the session protection API.
+      RTPBRIDGE_IMAGE: gcr.s24.dev/signal24/oss/rtpbridge:c66e941166fb31eb84e27bf9f0b23915dd1cf8b6@sha256:cee7f598ca59fa99e9555aeff9cfd98eabf861570412b16a506c8e9afa659d1a
     steps:
       - name: Checkout Gateway
         uses: actions/checkout@v7.0.0
-
-      - name: Checkout Latest rtpbridge
-        uses: actions/checkout@v7.0.0
-        with:
-          repository: zyno-io/rtpbridge
-          ref: main
-          path: .e2e/rtpbridge
-
-      - name: Record Backend Revision
-        id: backend
-        run: |
-          revision=$(git -C .e2e/rtpbridge rev-parse HEAD)
-          echo "$revision"
-          echo "revision=$revision" >> "$GITHUB_OUTPUT"
-          mkdir -p e2e-artifacts
-          echo "$revision" > e2e-artifacts/backend-revision.txt
-
-      - name: Set Up Buildx
-        uses: docker/setup-buildx-action@v4.1.0
-
-      - name: Build Latest rtpbridge
-        uses: docker/build-push-action@v7.2.0
-        with:
-          context: .e2e/rtpbridge
-          load: true
-          tags: rtc-session-gateway-rtpbridge-e2e:ci
-          build-args: BUILD_VERSION=e2e
-          labels: org.opencontainers.image.revision=${{ steps.backend.outputs.revision }}
-          cache-from: type=gha,scope=rtpbridge-e2e
-          cache-to: type=gha,mode=max,scope=rtpbridge-e2e
 
       - name: Setup Node
         uses: actions/setup-node@v6.4.0
@@ -133,6 +108,19 @@ jobs:
         run: |
           node scripts/prepare-sipbridge-runtime.mjs
           node -e 'console.log("SIPBRIDGE_IMAGE=" + require("./dependencies/sipbridge-runtime.json").image)' >> "$GITHUB_ENV"
+
+      - name: Log In To Canonical rtpbridge Registry
+        uses: docker/login-action@v4.4.0
+        with:
+          registry: gcr.s24.dev
+          username: ${{ secrets.RTPBRIDGE_REGISTRY_USERNAME }}
+          password: ${{ secrets.RTPBRIDGE_REGISTRY_TOKEN }}
+
+      - name: Pull Qualified rtpbridge Runtime
+        run: |
+          mkdir -p e2e-artifacts
+          printf '%s\n' "$RTPBRIDGE_IMAGE" > e2e-artifacts/rtpbridge-image.txt
+          docker pull "$RTPBRIDGE_IMAGE"
 
       - name: Run Full Stack E2E
         shell: bash

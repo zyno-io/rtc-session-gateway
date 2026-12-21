@@ -6,6 +6,7 @@ import { isIP } from 'node:net';
 import { tmpdir } from 'node:os';
 import { posix as path } from 'node:path';
 import { pipeline } from 'node:stream/promises';
+import { setTimeout as delay } from 'node:timers/promises';
 
 import axios, { AxiosError } from 'axios';
 
@@ -35,6 +36,7 @@ import {
     RecordingResult,
     RtpbridgeClient,
     RtpbridgeDtmfEvent,
+    RtpbridgeDtmfReceiver,
     RtpbridgeRecordingInfo,
     RtpbridgeServerInfo,
     RtpbridgeRequestError,
@@ -52,6 +54,7 @@ interface MediaSessionRecord {
     createdAt: string;
     updatedAt: string;
     client: RtpbridgeClient;
+    destroying?: boolean;
     endpoints: Map<string, MediaEndpointSnapshot>;
 }
 
@@ -96,7 +99,7 @@ export class MediaSessionService implements GatewayMediaController {
     private recordings = new Map<string, RecordingMetadata>();
     private pendingIceRestarts = new Map<string, Promise<{ sdpOffer: string; offerGeneration: number }>>();
     private activeEndpointActions = new Map<string, ActiveEndpointAction>();
-    private sensitiveGatherEndpointIds = new Set<string>();
+    private protectedInputs = new Map<string, string>();
     private handoffSessions = new Map<string, object>();
     /** Endpoint creations (webrtc, rtp, bridge) in flight per session; a handoff guard is refused while any is pending. */
     private endpointCreations = new Map<string, number>();
@@ -182,6 +185,8 @@ export class MediaSessionService implements GatewayMediaController {
 
     async destroySession(sessionId: string) {
         const session = this.requireSession(sessionId);
+        session.destroying = true;
+        this.cancelSessionActions(session);
         try {
             await session.client.destroySession(sessionId);
         } catch (err) {
@@ -392,52 +397,91 @@ export class MediaSessionService implements GatewayMediaController {
 
     async gather(sessionId: string, params: GatherParams) {
         const session = this.requireEndpointInSession(sessionId, params.endpointId);
-        this.assertDtmfGatherAvailable(params.endpointId, params.sensitive === true);
-        const gather = () => this.collectDtmf(session, params);
-        return params.sensitive ? this.withSensitiveDtmf(session, params.endpointId, gather) : gather();
+        this.assertDtmfGatherAvailable(session, params.endpointId, params.sensitive === true);
+        const gather = (input?: RtpbridgeDtmfReceiver) => this.collectDtmf(session, params, { input }).result;
+        return params.sensitive ? this.withProtectedInput(session, params.endpointId, false, gather) : gather();
     }
 
     async playAndGather(sessionId: string, params: PlayAndGatherParams) {
         const session = this.requireEndpointInSession(sessionId, params.endpointId);
-        this.assertDtmfGatherAvailable(params.endpointId, params.sensitive === true);
+        this.assertDtmfGatherAvailable(session, params.endpointId, params.sensitive === true);
         let playbackEndpointId: string | undefined;
-        let playbackStopped = false;
+        let playbackRemoval: Promise<void> | undefined;
 
-        const stopPlayback = async () => {
-            if (!playbackEndpointId || playbackStopped) return;
-            playbackStopped = true;
-            await this.removeTrackedEndpoint(session, playbackEndpointId).catch(() => undefined);
+        const stopPlayback = () => {
+            if (playbackEndpointId) {
+                playbackRemoval ??= this.removeTrackedEndpoint(session, playbackEndpointId).catch(() => undefined);
+            }
+            return playbackRemoval;
         };
 
-        const gather = async () => {
-            try {
-                const playback = await session.client.createFileEndpoint(sessionId, {
-                    source: params.source,
-                    loopCount: params.loopCount,
-                    cacheTtlSecs: params.cacheTtlSecs,
-                    headers: params.headers
-                });
-                playbackEndpointId = playback.endpointId;
-                this.addEndpoint(session, playbackEndpointId, 'file');
-
-                const result = await this.collectDtmf(session, params, {
-                    onFirstDigit: params.stopPlaybackOnDigit === false ? undefined : stopPlayback,
+        const gather = async (input?: RtpbridgeDtmfReceiver) => {
+            let stopRequested = false;
+            const finishedBeforeReply = new Set<string>();
+            const startGather = (waitForPlayback: boolean) =>
+                this.collectDtmf(session, params, {
+                    input,
+                    waitForPlayback,
+                    onFirstDigit:
+                        params.stopPlaybackOnDigit === false
+                            ? undefined
+                            : () => {
+                                  stopRequested = true;
+                                  return stopPlayback();
+                              },
                     resetTimeoutOn:
                         params.postPlaybackTimeoutMs === undefined
                             ? undefined
                             : {
                                   event: 'endpoint.file.finished',
                                   timeoutMs: params.postPlaybackTimeoutMs,
-                                  matches: event => event.endpointId === playbackEndpointId
+                                  matches: event => {
+                                      if (!event.endpointId) return false;
+                                      if (!playbackEndpointId) finishedBeforeReply.add(event.endpointId);
+                                      return event.endpointId === playbackEndpointId;
+                                  }
                               }
                 });
+
+            // The protected receiver can deliver digits as soon as the backend starts the prompt.
+            let collection = input ? startGather(true) : undefined;
+            collection?.result.catch(() => undefined);
+            try {
+                const playback = await session.client.createFileEndpoint(sessionId, {
+                    source: params.source,
+                    loopCount: params.loopCount,
+                    cacheTtlSecs: params.cacheTtlSecs,
+                    headers: params.headers,
+                    ...(input ? { protected: true } : {})
+                });
+                playbackEndpointId = playback.endpointId;
+                const tracked = this.addEndpoint(session, playbackEndpointId, 'file');
+                if (input && (!tracked || session.destroying || !session.endpoints.has(params.endpointId))) {
+                    return { digits: '', reason: 'cancelled' as const, playbackEndpointId };
+                }
+
+                collection ??= startGather(false);
+                collection.startTimeout();
+                if (finishedBeforeReply.has(playbackEndpointId) && params.postPlaybackTimeoutMs !== undefined) {
+                    collection.resetTimeout(params.postPlaybackTimeoutMs);
+                }
+                if (stopRequested) await stopPlayback();
+                const result = await collection.result;
+                if (input) {
+                    await stopPlayback();
+                    if (collection.wasCancelled() || session.destroying || !session.endpoints.has(params.endpointId)) {
+                        return { digits: '', reason: 'cancelled' as const, playbackEndpointId };
+                    }
+                }
                 return { ...result, playbackEndpointId };
             } finally {
+                collection?.cancel();
+                collection?.release();
                 await stopPlayback();
             }
         };
 
-        return params.sensitive ? this.withSensitiveDtmf(session, params.endpointId, gather) : gather();
+        return params.sensitive ? this.withProtectedInput(session, params.endpointId, true, gather) : gather();
     }
 
     async playAndWait(sessionId: string, params: PlayAndWaitParams) {
@@ -562,6 +606,7 @@ export class MediaSessionService implements GatewayMediaController {
      */
     async prepareHandoff(sessionId: string, ownerConnectionId: string | undefined, token: object, source?: { endpointId?: string; sdp: string }) {
         this.assertHandoffMedia(sessionId, ownerConnectionId, source?.sdp, source?.endpointId);
+        if (this.protectedInputs.has(sessionId)) throw new MediaActionConflictError('Handoff refused during protected input');
         // An endpoint being created now could land after validation and be destroyed with the session.
         if (this.endpointCreations.get(sessionId)) throw new MediaActionConflictError('Handoff refused while a media endpoint is being created');
         this.handoffSessions.set(sessionId, token);
@@ -612,7 +657,7 @@ export class MediaSessionService implements GatewayMediaController {
         const session = this.requireSession(sessionId);
         if (!this.handoffSessions.has(sessionId) || !session.endpoints.has(endpointId))
             throw new MediaActionConflictError('Handoff media is no longer reserved');
-        if (this.activeEndpointActions.has(endpointId) || this.sensitiveGatherEndpointIds.has(endpointId))
+        if (this.activeEndpointActions.has(endpointId) || this.protectedInputs.has(sessionId))
             throw new MediaActionConflictError('Cannot move an endpoint with an active media action');
         await session.client.transferEndpoint(endpointId, targetSessionId);
     }
@@ -903,6 +948,7 @@ export class MediaSessionService implements GatewayMediaController {
 
     private dropSession(sessionId: string) {
         this.handoffSessions.delete(sessionId);
+        this.protectedInputs.delete(sessionId);
         this.recordingUncertain.delete(sessionId);
         this.handoffRecordings.delete(sessionId);
         const session = this.sessions.get(sessionId);
@@ -913,7 +959,6 @@ export class MediaSessionService implements GatewayMediaController {
         for (const endpointId of session.endpoints.keys()) {
             this.rtpLocalSdp.delete(endpointId);
             this.endpointToSession.delete(endpointId);
-            this.sensitiveGatherEndpointIds.delete(endpointId);
         }
         for (const endpointId of session.endpoints.keys()) this.pendingIceRestarts.delete(endpointId);
         for (const [recordingId, metadata] of this.recordings) {
@@ -922,10 +967,12 @@ export class MediaSessionService implements GatewayMediaController {
         if (session.callId) this.mediaServers.unregisterCall(session.callId, session.backendId);
     }
 
-    private async collectDtmf(
+    private collectDtmf(
         session: MediaSessionRecord,
         params: GatherParams,
         hooks: {
+            input?: RtpbridgeDtmfReceiver;
+            waitForPlayback?: boolean;
             onFirstDigit?: () => Promise<void> | void;
             resetTimeoutOn?: {
                 event: string;
@@ -933,69 +980,101 @@ export class MediaSessionService implements GatewayMediaController {
                 matches: (event: { endpointId?: string }) => boolean;
             };
         } = {}
-    ): Promise<GatherResult> {
+    ) {
         const numDigits = positiveIntegerOrDefault(params.numDigits, undefined);
         const timeoutMs = positiveIntegerOrDefault(params.timeoutMs, 5_000)!;
         const interDigitTimeoutMs = positiveIntegerOrDefault(params.interDigitTimeoutMs, timeoutMs)!;
         const terminator = params.terminator ?? '#';
-        let cancel: () => void = () => undefined;
+        const { promise: result, resolve, reject } = Promise.withResolvers<GatherResult>();
         const release = this.claimEndpointAction(params.endpointId, 'gather', () => cancel());
 
-        return new Promise<GatherResult>(resolve => {
-            let digits = '';
-            let timer: NodeJS.Timeout | undefined;
-            let finished = false;
-            let firstDigit = true;
+        const input = hooks.input;
+        let digits = '';
+        let timer: NodeJS.Timeout | undefined;
+        let finished = false;
+        let cancelled = false;
+        let firstDigit = true;
 
-            const cleanup = () => {
-                if (timer) clearTimeout(timer);
-                session.client.removeListener('dtmf', onDtmf);
-                if (hooks.resetTimeoutOn) session.client.removeListener(hooks.resetTimeoutOn.event, onTimeoutReset);
-                release();
-            };
+        const cleanup = () => {
+            if (timer) clearTimeout(timer);
+            if (input) {
+                input.digits.off('digit', onPrivateDigit);
+                input.closed.removeEventListener('abort', cancel);
+                session.client.off('session.protection.faulted', onProtectionFailure);
+            } else {
+                session.client.off('dtmf', onDtmf);
+            }
+            if (hooks.resetTimeoutOn) session.client.removeListener(hooks.resetTimeoutOn.event, onTimeoutReset);
+            if (!hooks.waitForPlayback) release();
+        };
 
-            const finish = (reason: GatherResult['reason']) => {
-                if (finished) return;
-                finished = true;
-                cleanup();
-                resolve({ digits, reason });
-            };
+        const finish = (reason: GatherResult['reason']) => {
+            if (finished) return;
+            finished = true;
+            cleanup();
+            resolve({ digits, reason });
+        };
 
-            const armTimer = (delayMs: number) => {
-                if (timer) clearTimeout(timer);
-                timer = setTimeout(() => finish('timeout'), delayMs);
-            };
+        const armTimer = (delayMs: number) => {
+            if (timer) clearTimeout(timer);
+            timer = setTimeout(() => finish('timeout'), delayMs);
+        };
 
-            const onTimeoutReset = this.guarded('gather.timeoutReset', (event: { endpointId?: string }) => {
-                if (digits || !hooks.resetTimeoutOn?.matches(event)) return;
-                armTimer(hooks.resetTimeoutOn.timeoutMs);
-            });
+        const resetTimeout = (delayMs: number) => {
+            if (!finished && !digits) armTimer(delayMs);
+        };
+        const startTimeout = () => {
+            if (!finished && !timer) armTimer(timeoutMs);
+        };
 
-            const onDtmf = this.guarded('dtmf', (event: { endpointId?: string; digit?: string }) => {
-                if (event.endpointId !== params.endpointId || !event.digit) return;
-                const digit = event.digit.toUpperCase();
-                if (terminator.includes(digit)) {
-                    finish('terminator');
-                    return;
-                }
-
-                digits += digit;
-                if (firstDigit) {
-                    firstDigit = false;
-                    void hooks.onFirstDigit?.();
-                }
-                if (numDigits && digits.length >= numDigits) {
-                    finish('digits');
-                    return;
-                }
-                armTimer(interDigitTimeoutMs);
-            });
-
-            cancel = () => finish('cancelled');
-            session.client.on('dtmf', onDtmf);
-            if (hooks.resetTimeoutOn) session.client.on(hooks.resetTimeoutOn.event, onTimeoutReset);
-            armTimer(timeoutMs);
+        const onTimeoutReset = this.guarded('gather.timeoutReset', (event: { endpointId?: string }) => {
+            if (hooks.resetTimeoutOn?.matches(event)) resetTimeout(hooks.resetTimeoutOn.timeoutMs);
         });
+
+        const onDtmf = this.guarded('dtmf', (event: { endpointId?: string; digit?: string }) => {
+            if (event.endpointId !== params.endpointId || !event.digit) return;
+            const digit = event.digit.toUpperCase();
+            if (terminator.includes(digit)) {
+                finish('terminator');
+                return;
+            }
+
+            digits += digit;
+            if (firstDigit) {
+                firstDigit = false;
+                void hooks.onFirstDigit?.();
+            }
+            if (numDigits && digits.length >= numDigits) {
+                finish('digits');
+                return;
+            }
+            armTimer(interDigitTimeoutMs);
+        });
+
+        const onPrivateDigit = (digit: string) => onDtmf({ endpointId: params.endpointId, digit });
+        const onProtectionFailure = () => {
+            if (finished) return;
+            finished = true;
+            cleanup();
+            reject(new MediaUnavailableError('Protected DTMF input was interrupted'));
+        };
+
+        const cancel = () => {
+            cancelled = true;
+            if (input) digits = '';
+            finish('cancelled');
+        };
+        if (input) {
+            input.digits.on('digit', onPrivateDigit);
+            input.closed.addEventListener('abort', cancel, { once: true });
+            session.client.on('session.protection.faulted', onProtectionFailure);
+        } else {
+            session.client.on('dtmf', onDtmf);
+        }
+        if (hooks.resetTimeoutOn) session.client.on(hooks.resetTimeoutOn.event, onTimeoutReset);
+        if (input?.closed.aborted) cancel();
+        else if (!hooks.waitForPlayback) startTimeout();
+        return { result, cancel, release, startTimeout, resetTimeout, wasCancelled: () => cancelled };
     }
 
     private async waitForLeaveMessageTerminator(
@@ -1103,7 +1182,6 @@ export class MediaSessionService implements GatewayMediaController {
         this.endpointToSession.delete(endpointId);
         this.pendingIceRestarts.delete(endpointId);
         this.activeEndpointActions.delete(endpointId);
-        this.sensitiveGatherEndpointIds.delete(endpointId);
         this.touch(session);
     }
 
@@ -1141,40 +1219,105 @@ export class MediaSessionService implements GatewayMediaController {
         for (const endpointId of session.endpoints.keys()) this.cancelEndpointAction(endpointId);
     }
 
-    private assertDtmfGatherAvailable(endpointId: string, sensitive: boolean) {
-        const active = this.activeEndpointActions.get(endpointId);
-        if (this.sensitiveGatherEndpointIds.has(endpointId) || (sensitive && active)) {
-            throw new MediaActionConflictError(`Endpoint ${endpointId} already has active ${active?.name ?? 'sensitive gather'}`);
+    private assertDtmfGatherAvailable(session: MediaSessionRecord, endpointId: string, sensitive: boolean) {
+        if (this.protectedInputs.has(session.sessionId)) {
+            throw new MediaActionConflictError('Media session already has protected input');
+        }
+        if (sensitive && (this.activeEndpointActions.has(endpointId) || this.handoffSessions.has(session.sessionId))) {
+            throw new MediaActionConflictError('Cannot protect an endpoint with an active media action');
         }
     }
 
-    private async withSensitiveDtmf<T>(session: MediaSessionRecord, endpointId: string, operation: () => Promise<T>): Promise<T> {
-        this.sensitiveGatherEndpointIds.add(endpointId);
-        try {
-            await session.client.setSensitiveDtmf(endpointId, true);
-        } catch (err) {
-            this.sensitiveGatherEndpointIds.delete(endpointId);
-            this.logger.error({ err, endpointId }, 'Failed to enable sensitive DTMF mode');
-            throw err;
+    private async withProtectedInput<T>(
+        session: MediaSessionRecord,
+        endpointId: string,
+        playback: boolean,
+        operation: (input: RtpbridgeDtmfReceiver) => Promise<T>
+    ): Promise<T> {
+        const { client, sessionId } = session;
+        const modeId = randomUUID();
+        const endpoint = session.endpoints.get(endpointId);
+        if (endpoint?.type !== 'rtp' && endpoint?.type !== 'webrtc') {
+            throw new MediaActionConflictError('Protected DTMF requires an RTP or WebRTC participant');
         }
-
+        this.protectedInputs.set(sessionId, endpointId);
+        let input: RtpbridgeDtmfReceiver | undefined;
+        let startingProtection = false;
+        let receiverRetired = false;
+        let releaseGuard = true;
         try {
-            return await operation();
+            const { capabilities } = await client.getServerInfo();
+            if (
+                !capabilities?.includes('protection_split_mixer') ||
+                !capabilities.includes('websocket_receive_dtmf') ||
+                (playback && !capabilities.includes('playback_routing'))
+            ) {
+                throw new MediaUnavailableError('rtpbridge does not support protected DTMF input');
+            }
+            const initial = await client.getProtection();
+            if (initial.state !== 'inactive') throw new MediaActionConflictError('rtpbridge session already has active protection');
+            input = await client.openDtmfReceiver();
+            this.requireEndpointInSession(sessionId, endpointId);
+            if (session.destroying) throw new MediaUnavailableError('Media session is closing');
+            if (input.closed.aborted) throw new MediaUnavailableError('Protected DTMF receiver closed');
+            startingProtection = true;
+            const participants = [endpointId, input.endpointId];
+            const active = await client.startProtection(modeId, initial.revision, participants);
+            if (
+                active.modeId !== modeId ||
+                active.state !== 'active' ||
+                active.authorizedParticipants.length !== participants.length ||
+                !participants.every(id => active.authorizedParticipants.includes(id)) ||
+                input.closed.aborted
+            ) {
+                throw new MediaUnavailableError('rtpbridge did not confirm protected DTMF input');
+            }
+            this.requireEndpointInSession(sessionId, endpointId);
+            if (session.destroying) throw new MediaUnavailableError('Media session is closing');
+            return await operation(input);
         } finally {
             try {
-                await session.client.setSensitiveDtmf(endpointId, false);
-                this.sensitiveGatherEndpointIds.delete(endpointId);
-            } catch (err) {
-                // Fail closed: keep redacting downstream events if rtpbridge could
-                // not confirm that the endpoint left sensitive mode.
-                this.logger.error({ err, endpointId }, 'Failed to disable sensitive DTMF mode; continuing to redact endpoint events');
+                if (startingProtection && !session.destroying && this.sessions.get(sessionId) === session) {
+                    // A lost start or stop response can still have changed the backend. Read the live mode before releasing it.
+                    let state = await client.getProtection();
+                    const ownedMode = state.modeId === modeId;
+                    if (ownedMode && state.state !== 'draining') {
+                        try {
+                            state = await client.stopProtection(modeId, state.revision);
+                        } catch (err) {
+                            if (!(err instanceof RtpbridgeTimeoutError)) throw err;
+                            state = await client.getProtection();
+                        }
+                    }
+                    const deadline = Date.now() + 6_000;
+                    while (state.modeId === modeId && state.state === 'draining' && Date.now() < deadline) {
+                        await delay(100);
+                        state = await client.getProtection();
+                    }
+                    if (state.state !== 'inactive') throw new Error('rtpbridge protection did not return to inactive');
+                    // rtpbridge retires the private receiver as part of draining this mode.
+                    receiverRetired = ownedMode;
+                }
+            } catch {
+                if (!session.destroying && this.sessions.get(sessionId) === session) {
+                    releaseGuard = false;
+                    this.logger.error({ sessionId, endpointId }, 'Could not confirm that protected input ended');
+                    throw new MediaUnavailableError('Could not confirm that protected input ended');
+                }
+            } finally {
+                if (input) {
+                    input.close();
+                    if (!receiverRetired && !session.destroying && this.sessions.get(sessionId) === session)
+                        await client.removeEndpoint(input.endpointId).catch(() => undefined);
+                }
+                if (releaseGuard) this.protectedInputs.delete(sessionId);
             }
         }
     }
 
     private publishRtpbridgeEvent(session: MediaSessionRecord, event: unknown) {
         if (!session.ownerConnectionId || !this.eventPublisher) return;
-        const publishableEvent = redactSensitiveDtmfEvent(event, this.sensitiveGatherEndpointIds);
+        const publishableEvent = redactSensitiveDtmfEvent(event, this.protectedInputs.get(session.sessionId));
         this.eventPublisher.sendEvent(session.ownerConnectionId, {
             event: 'media.rtpbridge',
             sessionId: session.sessionId,
@@ -1304,14 +1447,14 @@ export class MediaSessionService implements GatewayMediaController {
     }
 }
 
-function redactSensitiveDtmfEvent(event: unknown, sensitiveEndpointIds: Set<string>): unknown {
+function redactSensitiveDtmfEvent(event: unknown, protectedEndpointId?: string): unknown {
     if (!event || typeof event !== 'object' || Array.isArray(event)) return event;
     const message = event as { event?: unknown; data?: unknown };
     if (message.event !== 'dtmf' || !message.data || typeof message.data !== 'object' || Array.isArray(message.data)) {
         return event;
     }
     const data = message.data as Partial<RtpbridgeDtmfEvent>;
-    const sensitive = data.sensitive === true || (typeof data.endpointId === 'string' && sensitiveEndpointIds.has(data.endpointId));
+    const sensitive = data.sensitive === true || (protectedEndpointId !== undefined && data.endpointId === protectedEndpointId);
     if (!sensitive) return event;
     return {
         ...message,

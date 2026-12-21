@@ -5,7 +5,7 @@ import http from 'node:http';
 import test from 'node:test';
 
 import { MediaActionConflictError, MediaSessionService, MediaUnavailableError } from '../src/media-session-service';
-import { RtpbridgeRequestError, RtpbridgeTimeoutError } from '../src/rtpbridge-client';
+import { type RtpbridgeProtectionState, RtpbridgeRequestError, RtpbridgeTimeoutError } from '../src/rtpbridge-client';
 import { RtpbridgeTransport } from '../src/rtpbridge-transport';
 
 test('media session service forwards rtpbridge events to the owner control connection', async () => {
@@ -177,38 +177,83 @@ test('media session service gathers DTMF locally from an endpoint', async () => 
     assert.deepEqual(await promise, { digits: '45', reason: 'digits' });
 });
 
-test('media session service redacts fanned-out DTMF events during a sensitive gather', async () => {
+test('protected playAndGather isolates the prompt and reads only private DTMF until the drain completes', async () => {
     const client = new FakeRtpbridgeClient();
     const publisher = new FakePublisher();
     const service = new MediaSessionService(new FakeMediaServerManager(client) as any, '/recordings', publisher);
+    const playbackCreated = Promise.withResolvers<void>();
+    client.fileCreation = playbackCreated.promise;
 
     await service.createSession({ ownerConnectionId: 'conn-1' });
     await service.createRtpOffer('media-session-1');
-
-    const promise = service.gather('media-session-1', {
+    const promise = service.playAndGather('media-session-1', {
         endpointId: 'rtp-1',
+        source: 'prompt.wav',
         numDigits: 2,
         timeoutMs: 1000,
         sensitive: true
     });
 
     await new Promise(resolve => setImmediate(resolve));
-    client.emit('dtmf', { endpointId: 'rtp-1', digit: '4', sensitive: true });
-    client.emit('rtpbridge.event', { event: 'dtmf', data: { endpointId: 'rtp-1', digit: '4', sensitive: true } });
-    client.emit('dtmf', { endpointId: 'rtp-1', digit: '5', sensitive: true });
-    client.emit('rtpbridge.event', { event: 'dtmf', data: { endpointId: 'rtp-1', digit: '5', sensitive: true } });
+    assert.deepEqual(client.protectedOperations, ['open', 'start', 'play']);
+    assert.deepEqual(client.protection.authorizedParticipants, ['rtp-1', 'receiver-1']);
+    client.emit('dtmf', { endpointId: 'rtp-1', digit: '8' });
+    client.emit('rtpbridge.event', { event: 'dtmf', data: { endpointId: 'rtp-1', digit: '8' } });
+    client.privateDigits.emit('digit', '4');
+    playbackCreated.resolve();
+    client.privateDigits.emit('digit', '5');
 
-    assert.deepEqual(await promise, { digits: '45', reason: 'digits' });
-    assert.deepEqual(client.sensitiveDtmfChanges, [
-        { endpointId: 'rtp-1', enabled: true },
-        { endpointId: 'rtp-1', enabled: false }
-    ]);
-    assert.deepEqual(
-        publisher.events.map(published => (published.event.data as any).data.digit),
-        ['~', '~']
-    );
-    assert.equal(JSON.stringify(publisher.events).includes('4'), false);
-    assert.equal(JSON.stringify(publisher.events).includes('5'), false);
+    assert.deepEqual(await promise, { digits: '45', reason: 'digits', playbackEndpointId: 'file-1' });
+    assert.deepEqual(client.protectedOperations, ['open', 'start', 'play', 'stop', 'drained', 'close']);
+    assert.equal((publisher.events[0].event.data as any).data.digit, '~');
+    assert.equal(publisher.events.length, 1);
+});
+
+test('protected playAndGather cancels a completed digit while prompt creation and participant removal are pending', async () => {
+    const client = new FakeRtpbridgeClient();
+    const service = new MediaSessionService(new FakeMediaServerManager(client) as any);
+    const playbackCreated = Promise.withResolvers<void>();
+    client.fileCreation = playbackCreated.promise;
+    const participantRemoved = Promise.withResolvers<void>();
+    client.rtpRemoval = participantRemoved.promise;
+    await service.createSession();
+    await service.createRtpOffer('media-session-1');
+
+    const gather = service.playAndGather('media-session-1', { endpointId: 'rtp-1', source: 'prompt.wav', sensitive: true, numDigits: 1 });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(client.protectedOperations, ['open', 'start', 'play']);
+    client.privateDigits.emit('digit', '4');
+    const removal = service.stopMedia('rtp-1');
+    playbackCreated.resolve();
+
+    assert.deepEqual(await gather, { digits: '', reason: 'cancelled', playbackEndpointId: 'file-1' });
+    participantRemoved.resolve();
+    await removal;
+    assert.deepEqual(client.removedEndpoints, ['rtp-1', 'file-1']);
+    assert.equal(client.privateDigits.listenerCount('digit'), 0);
+});
+
+test('protected playAndGather uses an early prompt-finished event', { timeout: 2000 }, async () => {
+    const client = new FakeRtpbridgeClient();
+    const service = new MediaSessionService(new FakeMediaServerManager(client) as any);
+    const playbackCreated = Promise.withResolvers<void>();
+    client.fileCreation = playbackCreated.promise;
+    await service.createSession();
+    await service.createRtpOffer('media-session-1');
+
+    const gather = service.playAndGather('media-session-1', {
+        endpointId: 'rtp-1',
+        source: 'prompt.wav',
+        sensitive: true,
+        timeoutMs: 10_000,
+        postPlaybackTimeoutMs: 20
+    });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(client.protectedOperations, ['open', 'start', 'play']);
+    client.emit('endpoint.file.finished', { endpointId: 'file-1' });
+    playbackCreated.resolve();
+
+    assert.deepEqual(await gather, { digits: '', reason: 'timeout', playbackEndpointId: 'file-1' });
 });
 
 test('media session service leaves normal DTMF event values visible', async () => {
@@ -222,50 +267,65 @@ test('media session service leaves normal DTMF event values visible', async () =
     assert.equal((publisher.events[0].event.data as any).data.digit, '7');
 });
 
-test('media session service fails closed when rtpbridge cannot enable sensitive DTMF', async () => {
+test('protected playAndGather refuses to play when rtpbridge cannot confirm protection', async () => {
     const client = new FakeRtpbridgeClient();
-    client.sensitiveDtmfError = new Error('privacy control unavailable');
+    client.protectionStartError = new Error('privacy control unavailable');
     const service = new MediaSessionService(new FakeMediaServerManager(client) as any);
 
-    await service.createSession({ ownerConnectionId: 'conn-1' });
+    await service.createSession();
     await service.createRtpOffer('media-session-1');
 
     await assert.rejects(
-        service.gather('media-session-1', {
+        service.playAndGather('media-session-1', {
             endpointId: 'rtp-1',
-            numDigits: 1,
+            source: 'prompt.wav',
             sensitive: true
         }),
         /privacy control unavailable/
     );
+    assert.deepEqual(client.protectedOperations, ['open', 'start', 'stop', 'drained', 'close']);
+    assert.deepEqual(client.fileSources, []);
     assert.equal(client.listenerCount('dtmf'), 0);
 });
 
-test('media session service keeps redacting when rtpbridge cannot disable sensitive DTMF', async () => {
+test('protected gather drops partial digits when the private receiver closes', async () => {
+    const client = new FakeRtpbridgeClient();
+    const service = new MediaSessionService(new FakeMediaServerManager(client) as any);
+
+    await service.createSession();
+    await service.createRtpOffer('media-session-1');
+    const promise = service.gather('media-session-1', { endpointId: 'rtp-1', numDigits: 2, sensitive: true });
+    await new Promise(resolve => setImmediate(resolve));
+    client.privateDigits.emit('digit', '4');
+    client.privateReceiverClosed.abort();
+
+    assert.deepEqual(await promise, { digits: '', reason: 'cancelled' });
+    assert.deepEqual(client.protectedOperations, ['open', 'start', 'stop', 'drained', 'close']);
+});
+
+test('protected gather with an unconfirmed stop fails and leaves its session guarded', async () => {
     const client = new FakeRtpbridgeClient();
     const publisher = new FakePublisher();
     const service = new MediaSessionService(new FakeMediaServerManager(client) as any, '/recordings', publisher);
 
     await service.createSession({ ownerConnectionId: 'conn-1' });
     await service.createRtpOffer('media-session-1');
-    const promise = service.gather('media-session-1', {
-        endpointId: 'rtp-1',
-        numDigits: 1,
-        sensitive: true
-    });
+    const promise = service.gather('media-session-1', { endpointId: 'rtp-1', numDigits: 1, sensitive: true });
+    const rejected = assert.rejects(promise, /Could not confirm that protected input ended/);
     await new Promise(resolve => setImmediate(resolve));
-    client.sensitiveDtmfDisableError = new Error('privacy release unavailable');
-    client.emit('dtmf', { endpointId: 'rtp-1', digit: '8', sensitive: true });
-    assert.deepEqual(await promise, { digits: '8', reason: 'digits' });
+    client.protectionStopError = new Error('privacy release unavailable');
+    client.privateDigits.emit('digit', '8');
+    await rejected;
 
     client.emit('rtpbridge.event', { event: 'dtmf', data: { endpointId: 'rtp-1', digit: '9', sensitive: false } });
     assert.equal((publisher.events[0].event.data as any).data.digit, '~');
+    await assert.rejects(service.gather('media-session-1', { endpointId: 'rtp-1' }), MediaActionConflictError);
 });
 
 test('media session service rejects overlapping gathers while sensitive mode is being established', async () => {
     const client = new FakeRtpbridgeClient();
     let releaseSensitiveMode!: () => void;
-    client.sensitiveDtmfDelay = new Promise(resolve => {
+    client.protectionStartDelay = new Promise(resolve => {
         releaseSensitiveMode = resolve;
     });
     const service = new MediaSessionService(new FakeMediaServerManager(client) as any);
@@ -281,7 +341,7 @@ test('media session service rejects overlapping gathers while sensitive mode is 
     await assert.rejects(service.gather('media-session-1', { endpointId: 'rtp-1', numDigits: 1 }), MediaActionConflictError);
     releaseSensitiveMode();
     await new Promise(resolve => setImmediate(resolve));
-    client.emit('dtmf', { endpointId: 'rtp-1', digit: '1', sensitive: true });
+    client.privateDigits.emit('digit', '1');
     assert.deepEqual(await sensitiveGather, { digits: '1', reason: 'digits' });
 });
 
@@ -1217,15 +1277,20 @@ class FakeRtpbridgeClient extends EventEmitter {
     startedVad: Array<{ endpointId: string; options: unknown }> = [];
     stoppedVad: string[] = [];
     injectedDtmf: Array<{ endpointId: string; digit: string }> = [];
-    sensitiveDtmfChanges: Array<{ endpointId: string; enabled: boolean }> = [];
-    sensitiveDtmfError?: Error;
-    sensitiveDtmfDisableError?: Error;
-    sensitiveDtmfDelay?: Promise<void>;
+    protectionStartError?: Error;
+    protectionStopError?: Error;
+    protectionStartDelay?: Promise<void>;
+    protectedOperations: string[] = [];
+    protection: RtpbridgeProtectionState = { revision: 0, state: 'inactive', modeId: null, authorizedParticipants: [] };
+    privateDigits = new EventEmitter();
+    privateReceiverClosed = new AbortController();
     updatedDirections: Array<{ endpointId: string; direction: string }> = [];
     bridgedSessions: Array<{ targetSessionId: string; direction?: string }> = [];
     bridgeSessionDelay?: Promise<void>;
     bridgeSessionStarted?: () => void;
     fileSources: string[] = [];
+    fileCreation?: Promise<void>;
+    rtpRemoval?: Promise<void>;
 
     constructor(
         private sessionId = 'media-session-1',
@@ -1241,7 +1306,11 @@ class FakeRtpbridgeClient extends EventEmitter {
     }
 
     async getServerInfo() {
-        return { hostname: this.backendId, mediaIp: this.mediaIp };
+        return {
+            hostname: this.backendId,
+            mediaIp: this.mediaIp,
+            capabilities: ['protection_split_mixer', 'websocket_receive_dtmf', 'playback_routing']
+        };
     }
 
     async createSession() {
@@ -1270,8 +1339,10 @@ class FakeRtpbridgeClient extends EventEmitter {
         };
     }
 
-    async createFileEndpoint(_sessionId: string, params: { source: string }) {
+    async createFileEndpoint(_sessionId: string, params: { source: string; protected?: boolean }) {
+        if (params.protected) this.protectedOperations.push('play');
         this.fileSources.push(params.source);
+        if (this.fileCreation) await this.fileCreation;
         return { endpointId: 'file-1' };
     }
 
@@ -1281,17 +1352,47 @@ class FakeRtpbridgeClient extends EventEmitter {
 
     async removeEndpoint(endpointId: string) {
         this.removedEndpoints.push(endpointId);
+        if (endpointId === 'rtp-1' && this.rtpRemoval) await this.rtpRemoval;
     }
 
     async injectDtmf(endpointId: string, digit: string) {
         this.injectedDtmf.push({ endpointId, digit });
     }
 
-    async setSensitiveDtmf(endpointId: string, enabled: boolean) {
-        this.sensitiveDtmfChanges.push({ endpointId, enabled });
-        if (enabled && this.sensitiveDtmfError) throw this.sensitiveDtmfError;
-        if (enabled) await this.sensitiveDtmfDelay;
-        if (!enabled && this.sensitiveDtmfDisableError) throw this.sensitiveDtmfDisableError;
+    async openDtmfReceiver() {
+        this.protectedOperations.push('open');
+        return {
+            endpointId: 'receiver-1',
+            digits: this.privateDigits,
+            closed: this.privateReceiverClosed.signal,
+            close: () => this.protectedOperations.push('close')
+        };
+    }
+
+    async getProtection() {
+        if (this.protection.state === 'draining') {
+            this.protectedOperations.push('drained');
+            this.protection = { revision: this.protection.revision + 1, state: 'inactive', modeId: null, authorizedParticipants: [] };
+        }
+        return this.protection;
+    }
+
+    async startProtection(modeId: string, revision: number, participants: string[]) {
+        this.protectedOperations.push('start');
+        await this.protectionStartDelay;
+        assert.equal(revision, this.protection.revision);
+        this.protection = { revision: revision + 1, state: 'active', modeId, authorizedParticipants: participants };
+        if (this.protectionStartError) throw this.protectionStartError;
+        return this.protection;
+    }
+
+    async stopProtection(modeId: string, revision: number) {
+        this.protectedOperations.push('stop');
+        if (this.protectionStopError) throw this.protectionStopError;
+        assert.equal(modeId, this.protection.modeId);
+        assert.equal(revision, this.protection.revision);
+        this.protection = { ...this.protection, revision: revision + 1, state: 'draining' };
+        return this.protection;
     }
 
     async updateDirection(endpointId: string, direction: string) {
