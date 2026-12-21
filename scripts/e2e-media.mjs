@@ -68,7 +68,7 @@ export function assertAudio(packets, { minimum = 70, frequency = 440, label = 'a
     return { packets: audio.length, audible: audible.length, samples: samples.length, rms, frequency: measured };
 }
 
-export function pcapRtp(buffer, endpointId) {
+export function pcapRtp(buffer, endpointId, payloadTypes = [0]) {
     assert(buffer.length > 24, 'PCAP must contain packets');
     const littleEndian = buffer.readUInt32LE(0) === 0xa1b2c3d4;
     assert(littleEndian || buffer.readUInt32BE(0) === 0xa1b2c3d4, 'unsupported PCAP magic');
@@ -95,7 +95,9 @@ export function pcapRtp(buffer, endpointId) {
         const udpLength = frame.readUInt16BE(udp + 4);
         assert.equal(udp + udpLength, frame.length, 'invalid UDP length');
         const payload = frame.subarray(udp + 8);
-        if (payload.subarray(0, 4).toString() === 'RBP1') {
+        const marker = payload.subarray(0, 4).toString();
+        if (marker === 'RBE1') continue; // Recording timeline event.
+        if (marker === 'RBP1') {
             descriptor = JSON.parse(payload.subarray(4).toString());
             assert.equal(descriptor.v, 1, 'recording descriptor version');
             assert.equal(descriptor.codec, 'PCMU', 'recording codec');
@@ -108,7 +110,7 @@ export function pcapRtp(buffer, endpointId) {
         if (payload[1] >= 200 && payload[1] <= 204) continue;
         assert(descriptor, 'recording must describe its stream before media');
         const packet = parseRtp(payload);
-        if (packet.payloadType === 0) packets.push(packet);
+        if (payloadTypes.includes(packet.payloadType)) packets.push(packet);
     }
     return packets;
 }
