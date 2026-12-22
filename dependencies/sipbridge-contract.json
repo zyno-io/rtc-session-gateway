@@ -12,7 +12,7 @@
     "digest_challenge_case_sha256": "01647794997aa864eab906cccfdacb010673b25d1c2ea6922a3a733878c26004",
     "wire_encoding": "json",
     "subprotocol": "sipbridge.control.json.v1",
-    "sipbridgeRevision": "8536cc0031eed0781cc2650023b4483f5c86b7be",
+    "sipbridgeRevision": "4d9fc1aafd86285ea1b972352d0a76f82467790e",
     "files": {
         "schema": {
             "path": "dependencies/sipbridge-control.proto",

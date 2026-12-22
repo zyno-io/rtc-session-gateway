@@ -93,7 +93,9 @@ Set `fixedCallerMedia: true` in the application's initial SIP answer to use
 shared media for subsequent SIP transfers. In `sip.transfer`, set
 `requestUri` to the peer's SIP destination. Set `proxy` when the peer's trusted
 next hop differs from the destination host. The gateway pins the SIP leg to an
-allowlisted IP. For TLS, the peer's certificate must cover the pinned IP.
+allowlisted IP. For TLS, SipBridge verifies the certificate against the trusted
+next hop's DNS name while dialing the pinned IP. If the next hop is specified
+as an IP address, the peer's certificate must cover that IP.
 
 To hand the call back, the peer sends an in-dialog REFER with a SIP
 Refer-To URI. The gateway resumes the application route it saved on the

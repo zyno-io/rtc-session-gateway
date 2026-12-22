@@ -1,6 +1,6 @@
 {
     "repository": "https://github.com/zyno-io/sipbridge",
-    "revision": "8536cc0031eed0781cc2650023b4483f5c86b7be",
-    "image": "gcr.s24.dev/signal24/oss/sipbridge:8536cc0031eed0781cc2650023b4483f5c86b7be@sha256:f37adc95c2448b3e38edd2ceb688c90d01aee1166ab08581bffd4b2b8c0cd20e",
+    "revision": "4d9fc1aafd86285ea1b972352d0a76f82467790e",
+    "image": "gcr.s24.dev/signal24/oss/sipbridge:4d9fc1aafd86285ea1b972352d0a76f82467790e@sha256:c925cb1c5fd0083fefbf99a55620bce22435e12ecffe3fe36d2fa8c5db525f78",
     "schema_sha256": "aa21438374a1e098d159bd2e4c16ce9def0b4281959f30caa691d169a8fe3eea"
 }

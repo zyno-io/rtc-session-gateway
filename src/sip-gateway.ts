@@ -3,6 +3,7 @@ import {
     SipDialRejectedError,
     dialogRequestHeaders,
     messageCarriesSdp,
+    outboundSipTransport,
     SipbridgeSignaling,
     type IncomingSipRequest,
     type NativeDialog,
@@ -959,7 +960,7 @@ export class SipGateway {
                 !media.hasHandoffEndpoint ||
                 !media.adoptHandoffEndpoint ||
                 !media.releaseMovedHandoffEndpoint ||
-                !this.config.RTC_ENDPOINTS_FILE ||
+                !(this.config.RTC_ENDPOINTS_FILE || this.config.RTPBRIDGE_DNS_ALIAS) ||
                 !backendId ||
                 !sourceEndpointId ||
                 !sipTarget(params.requestUri)
@@ -1127,7 +1128,7 @@ export class SipGateway {
                       ])
                   }
                 : params.headers;
-            const proxy = shared ? await this.sharedHandoffProxy(params.proxy ?? params.requestUri) : params.proxy;
+            const proxy = shared ? await this.sharedHandoffProxy(params.proxy ?? params.requestUri, params.requestUri) : params.proxy;
             if (shared) {
                 this.assertLiveCall(call);
                 if (pending.cancelRequested) throw new InvalidCallStateError('Transfer cancelled');
@@ -1926,7 +1927,7 @@ export class SipGateway {
         return this.config.SIP_SHARED_MEDIA_HANDOFF_PEER_CIDRS?.some(range => overlaps(range, address)) ?? false;
     }
 
-    private async sharedHandoffProxy(nextHop: string): Promise<string> {
+    private async sharedHandoffProxy(nextHop: string, requestUri: string): Promise<string> {
         const target = /^(?:sips?:)?(?:[+\w.-]+@)?(\[[0-9a-f:.]+\]|[\w.-]+)(?::(\d{1,5}))?(?:;[^?\s<>]*)?$/i.exec(nextHop);
         const port = target?.[2];
         if (!target || (port && (+port < 1 || +port > 65535))) throw new InvalidCallStateError('Invalid shared handoff SIP next hop');
@@ -1934,7 +1935,8 @@ export class SipGateway {
         const addresses = await resolveHost(host);
         const ip = addresses?.find(address => this.isSharedHandoffPeer(address));
         if (!ip) throw new InvalidCallStateError('Shared handoff SIP next hop is outside the peer allowlist');
-        return `sip:${isIP(ip) === 6 ? `[${ip}]` : ip}${port ? `:${port}` : ''}`;
+        const tlsName = outboundSipTransport(requestUri) === 'tls' && !isIP(host) ? `;tls-server-name=${host}` : '';
+        return `sip:${isIP(ip) === 6 ? `[${ip}]` : ip}${port ? `:${port}` : ''}${tlsName}`;
     }
 
     private async handleRefer(call: ActiveCall, dialog: NativeDialog, req: IncomingSipRequest, res: SipResponse) {
