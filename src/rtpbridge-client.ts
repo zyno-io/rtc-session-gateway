@@ -12,7 +12,7 @@ export interface RtpbridgeClientOptions {
     backendId?: string;
     timeoutMs?: number;
     connectionTimeoutMs?: number;
-    websocketOptions?: ClientOptions;
+    websocketOptions?: ClientOptions & { servername?: string };
     iceUrls?: string[];
 }
 
@@ -23,6 +23,7 @@ export interface FileEndpointParams {
     timeoutMs?: number;
     cacheTtlSecs?: number;
     shared?: boolean;
+    protected?: boolean;
     headers?: Record<string, string>;
 }
 
@@ -41,6 +42,21 @@ export interface RtpbridgeServerInfo {
     hostname: string;
     version?: string;
     mediaIp: string | string[];
+    capabilities?: string[];
+}
+
+export interface RtpbridgeProtectionState {
+    revision: number;
+    state: 'inactive' | 'active' | 'faulted' | 'draining';
+    modeId: string | null;
+    authorizedParticipants: string[];
+}
+
+export interface RtpbridgeDtmfReceiver {
+    endpointId: string;
+    digits: EventEmitter;
+    closed: AbortSignal;
+    close(): void;
 }
 
 export interface RtpbridgeDtmfEvent {
@@ -222,8 +238,106 @@ export class RtpbridgeClient extends EventEmitter {
         await this.sendRequest('endpoint.dtmf.inject', { endpointId, digit });
     }
 
-    async setSensitiveDtmf(endpointId: string, enabled: boolean): Promise<void> {
-        await this.sendRequest('endpoint.dtmf.set_sensitive', { endpointId, enabled });
+    async getProtection(): Promise<RtpbridgeProtectionState> {
+        const reply = await this.sendRequest('session.info', {});
+        return parseProtection(reply.protection);
+    }
+
+    async startProtection(modeId: string, expectedRevision: number, participants: string[]): Promise<RtpbridgeProtectionState> {
+        const reply = await this.sendRequest('session.protection.start', {
+            modeId,
+            expectedRevision,
+            authorizedParticipants: participants,
+            context: 'private-input',
+            maxDurationMs: 600_000
+        });
+        return parseProtection(reply);
+    }
+
+    async stopProtection(modeId: string, expectedRevision: number): Promise<RtpbridgeProtectionState> {
+        const reply = await this.sendRequest('session.protection.stop', { modeId, expectedRevision });
+        return parseProtection(reply);
+    }
+
+    async openDtmfReceiver(): Promise<RtpbridgeDtmfReceiver> {
+        const url = new URL(this.options.url);
+        const loopback = ['127.0.0.1', '[::1]', 'localhost'].includes(url.hostname);
+        if (url.protocol !== 'wss:' && !(url.protocol === 'ws:' && loopback)) {
+            throw new RtpbridgeRequestError('Protected DTMF requires TLS or a loopback connection');
+        }
+        const response = await this.sendRequest('endpoint.create_websocket', { direction: 'recvonly', receiveDtmf: true });
+        const { endpointId, connectToken } = response;
+        if (typeof endpointId !== 'string' || !endpointId) {
+            throw new RtpbridgeRequestError('Invalid DTMF receiver endpoint', 'protocol_error');
+        }
+
+        let socket: WebSocket | undefined;
+        try {
+            if (typeof connectToken !== 'string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(connectToken)) {
+                throw new RtpbridgeRequestError('Invalid DTMF receiver token', 'protocol_error');
+            }
+            url.pathname = '/audio/' + connectToken;
+            url.search = '';
+            url.hash = '';
+            url.username = '';
+            url.password = '';
+            const { ca, servername } = this.options.websocketOptions ?? {};
+            const socketOptions: ClientOptions & { servername?: string } = { ca, servername, maxPayload: 65_536 };
+            const peer = new WebSocket(url, socketOptions);
+            socket = peer;
+
+            const received = new EventEmitter();
+            const closed = new AbortController();
+            peer.on('error', () => closed.abort());
+            peer.on('close', () => closed.abort());
+            peer.on('message', (data, binary) => {
+                if (binary || closed.signal.aborted) return;
+                let message: { type?: unknown; digit?: unknown } | null;
+                try {
+                    message = JSON.parse(data.toString());
+                } catch {
+                    return;
+                }
+                if (message?.type === 'dtmf' && typeof message.digit === 'string' && /^[0-9A-D*#]$/.test(message.digit)) {
+                    received.emit('digit', message.digit);
+                }
+            });
+
+            // Both the upgrade and the backend's session attachment must finish before authorizing the receiver.
+            await new Promise<void>((resolve, reject) => {
+                let attached = false;
+                const onAttached = (event?: { endpointId?: string }) => {
+                    if (event?.endpointId !== endpointId) return;
+                    attached = true;
+                    onReady();
+                };
+                const onReady = () => {
+                    if (!attached || peer.readyState !== WebSocket.OPEN) return;
+                    cleanup();
+                    resolve();
+                };
+                const onFailure = () => {
+                    cleanup();
+                    reject(new RtpbridgeRequestError('Protected DTMF receiver failed to connect'));
+                };
+                const timer = setTimeout(onFailure, this.options.connectionTimeoutMs ?? 5_000);
+                const cleanup = () => {
+                    clearTimeout(timer);
+                    peer.off('open', onReady);
+                    this.off('endpoint.ws.connected', onAttached);
+                    closed.signal.removeEventListener('abort', onFailure);
+                };
+                peer.on('open', onReady);
+                this.on('endpoint.ws.connected', onAttached);
+                closed.signal.addEventListener('abort', onFailure, { once: true });
+            });
+            return { endpointId, digits: received, closed: closed.signal, close: () => peer.close() };
+        } catch {
+            socket?.terminate();
+            await this.removeEndpoint(endpointId).catch(() => undefined);
+            // The audio URL contains a one-time capability. Do not propagate a transport error that could include it.
+            throw new RtpbridgeRequestError('Protected DTMF receiver failed to connect');
+        }
     }
 
     async createFileEndpoint(sessionId: string, params: FileEndpointParams): Promise<{ endpointId: string }> {
@@ -472,6 +586,23 @@ export class RtpbridgeClient extends EventEmitter {
         this.closeHandlers = [];
         for (const handler of handlers) handler();
     }
+}
+
+function parseProtection(value: unknown): RtpbridgeProtectionState {
+    const reply = value as Partial<RtpbridgeProtectionState> | undefined;
+    if (
+        !reply ||
+        typeof reply.revision !== 'number' ||
+        !Number.isSafeInteger(reply.revision) ||
+        reply.revision < 0 ||
+        (reply.state !== 'inactive' && reply.state !== 'active' && reply.state !== 'faulted' && reply.state !== 'draining') ||
+        (reply.state === 'inactive' ? reply.modeId !== null : typeof reply.modeId !== 'string' || !reply.modeId) ||
+        !Array.isArray(reply.authorizedParticipants) ||
+        reply.authorizedParticipants.some(id => typeof id !== 'string')
+    ) {
+        throw new RtpbridgeRequestError('Invalid rtpbridge protection state', 'protocol_error');
+    }
+    return reply as RtpbridgeProtectionState;
 }
 
 function toSnakeCase(obj: Record<string, unknown>) {

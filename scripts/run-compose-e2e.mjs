@@ -878,7 +878,7 @@ async function startPendingGather(sessionId, endpointId) {
         endpointId,
         numDigits: 2,
         timeoutMs: 12_000,
-        sensitive: true
+        sensitive: secure
     });
     // Attach immediately so teardown failures cannot become unhandled rejections.
     pending.catch(() => undefined);
@@ -886,7 +886,7 @@ async function startPendingGather(sessionId, endpointId) {
     const conflict = await e2eFetch(`${gatewayBaseUrl}/sessions/${encodeURIComponent(sessionId)}/media/gather`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ endpointId, numDigits: 1, timeoutMs: 100, sensitive: true })
+        body: JSON.stringify({ endpointId, numDigits: 1, timeoutMs: 100, sensitive: secure })
     });
     assertEqual(conflict.status, 409, 'pending gather must be active before teardown');
     return { pending };
@@ -1540,7 +1540,7 @@ async function runMediaActionsScenario() {
     step('Running local media action scenario');
     const probe = await RtpProbeClient.start();
     const audio = await probe.startAudioServer();
-    const session = await postJson(`${gatewayBaseUrl}/sessions`, {
+    const session = await control.request('session.create', {
         callId: 'e2e-media-actions-call'
     });
     const sessionId = session.sessionId;
@@ -1551,6 +1551,12 @@ async function runMediaActionsScenario() {
         offer = await createAnsweredRtpEndpoint(sessionId, peer);
         const rtpTarget = parseRtpTarget(offer.sdpOffer, rtpbridgeMediaHost);
         await probe.sendPackets(peer.peerId, rtpTarget, 5);
+        const recording = secure
+            ? await postJson(`${gatewayBaseUrl}/sessions/${sessionId}/recordings`, {
+                  endpointId: offer.endpointId,
+                  filePath: 'e2e-protected-gather.pcap'
+              })
+            : undefined;
 
         const gatherPromise = postJson(`${gatewayBaseUrl}/sessions/${encodeURIComponent(sessionId)}/media/gather`, {
             endpointId: offer.endpointId,
@@ -1568,15 +1574,35 @@ async function runMediaActionsScenario() {
             source: audio.url,
             numDigits: 1,
             timeoutMs: 5_000,
-            interDigitTimeoutMs: 1_000
+            interDigitTimeoutMs: 1_000,
+            sensitive: secure
         });
-        await sendDtmfSequenceUntilSettled(playAndGatherPromise, probe, peer.peerId, rtpTarget, ['7'], {
-            intervalMs: 250
-        });
+        if (secure) {
+            playAndGatherPromise.catch(() => undefined);
+            await control.waitForEvent('media.rtpbridge', 5_000, message => {
+                return message.sessionId === sessionId && message.data?.event === 'endpoint.file.started';
+            });
+            await probe.sendDtmf(peer.peerId, rtpTarget, '7');
+        } else {
+            await sendDtmfSequenceUntilSettled(playAndGatherPromise, probe, peer.peerId, rtpTarget, ['7'], { intervalMs: 250 });
+        }
         const playAndGather = await playAndGatherPromise;
         assertEqual(playAndGather.digits, '7', 'media.playAndGather should collect a digit');
         assertEqual(playAndGather.reason, 'digits', 'media.playAndGather should complete by digit count');
         assert(playAndGather.playbackEndpointId, 'media.playAndGather should return playback endpoint id');
+        if (recording) {
+            await control.waitForEvent('media.rtpbridge', 5_000, message => {
+                return message.sessionId === sessionId && message.data?.event === 'session.protection.ended';
+            });
+            const leaked = control.hasBufferedEvent('media.rtpbridge', message => {
+                return message.sessionId === sessionId && message.data?.event === 'dtmf' && message.data.data.digit !== '4';
+            });
+            assert(!leaked, 'protected DTMF must stay off the control event stream');
+            const stopped = await postJson(`${gatewayBaseUrl}/recordings/${recording.recordingId}/stop`, {});
+            const capture = await getBinary(`${gatewayBaseUrl}${stopped.downloadPath}`);
+            const digits = pcapRtp(capture, offer.endpointId, [101]).map(packet => packet.payloadHex.slice(0, 2));
+            assert(digits.length > 0 && digits.every(digit => digit === '04'), 'recording should contain only the ordinary digit');
+        }
 
         const leaveMessagePromise = postJson(`${gatewayBaseUrl}/sessions/${encodeURIComponent(sessionId)}/media/leave-message`, {
             endpointId: offer.endpointId,
@@ -1960,6 +1986,9 @@ async function connectControl(url) {
                 };
                 requestWaiters.push(waiter);
             });
+        },
+        hasBufferedEvent(event, predicate) {
+            return bufferedEvents.some(message => matchesControlEvent(message, event, predicate));
         },
         waitForEvent(event, timeoutMs, predicate = () => true) {
             const bufferedIndex = bufferedEvents.findIndex(message => matchesControlEvent(message, event, predicate));
