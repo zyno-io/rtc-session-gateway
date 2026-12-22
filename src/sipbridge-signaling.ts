@@ -91,6 +91,18 @@ export class NativeOperationError extends Error {
         super(message);
     }
 }
+export class SipDialRejectedError extends NativeOperationError {
+    readonly sipReason: string;
+
+    constructor(status: number, reason: string, sipCallId?: string) {
+        const sipReason = reason
+            .replace(/\p{Cc}/gu, ' ')
+            .trim()
+            .slice(0, 256);
+        super(sipReason ? `SIP ${status} ${sipReason}` : `SIP ${status}`, false, false, status, false, true, sipCallId);
+        this.sipReason = sipReason;
+    }
+}
 export interface IncomingSipRequest {
     method: string;
     uri: string;
@@ -822,19 +834,13 @@ export class SipbridgeSignaling extends EventEmitter {
             // awaited, so isEnded never lags the snapshot.
             if (created && terminal) {
                 if (event.kind === DialogEvent_Kind.FAILED && event.snapshot.kind === ContextSnapshot_Kind.UAC && !event.snapshot.answered) {
-                    const status = event.message?.status ?? 0;
-                    const rejected = event.message?.method === 'INVITE' && status >= 300 && status <= 699;
+                    const message = event.message;
                     const callId = event.snapshot.callId;
                     const sipCallId = /^[a-z0-9_-]{1,128}@sipbridge$/i.test(callId) ? callId : undefined;
-                    state.outboundSetupFailure = new NativeOperationError(
-                        rejected ? `SIP non-success response: ${status}` : event.error || 'SIP call ended',
-                        false,
-                        false,
-                        rejected ? status : 0,
-                        false,
-                        rejected,
-                        sipCallId
-                    );
+                    state.outboundSetupFailure =
+                        message?.method === 'INVITE' && message.status >= 300 && message.status <= 699
+                            ? new SipDialRejectedError(message.status, message.reason, sipCallId)
+                            : new NativeOperationError(event.error || 'SIP call ended', false, false, 0, false, false, sipCallId);
                 }
                 const reason = event.kind === DialogEvent_Kind.ENDED ? 'bye' : 'terminated';
                 if (state.endTimer) {

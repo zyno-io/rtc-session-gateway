@@ -195,7 +195,7 @@ export class ControlServer {
 
 function errorForCommand(err: unknown) {
     const commandError = controlErrorForCommand(err);
-    if (commandError) return makeControlError(commandError.code, commandError.message);
+    if (commandError) return makeControlError(commandError.code, commandError.message, commandError.details);
     if (err instanceof CallNotFoundError) return makeControlError('NOT_FOUND', err.message);
     if (err instanceof InvalidCallStateError) return makeControlError('CONFLICT', err.message);
     if (err instanceof ControlProtocolError) return makeControlError(err.code, err.message);

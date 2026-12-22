@@ -1,5 +1,6 @@
 import {
     NativeOperationError,
+    SipDialRejectedError,
     dialogRequestHeaders,
     messageCarriesSdp,
     SipbridgeSignaling,
@@ -1493,6 +1494,10 @@ export class SipGateway {
                     },
                     'Outbound SIP dialog failed'
                 );
+            }
+            if (err instanceof SipDialRejectedError) {
+                if (pending.cancelRequested && err.sipStatus === 487) throw new InvalidCallStateError('Outbound SIP call was cancelled');
+                throw err;
             }
             if (err instanceof NativeOperationError && (err.uncertain || err.unavailable)) throw err;
             throw new InvalidCallStateError(errorMessage(err));

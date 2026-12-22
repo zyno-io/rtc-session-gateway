@@ -3,7 +3,8 @@ import { EventEmitter } from 'node:events';
 import test from 'node:test';
 import { CallRegistry } from '../src/call-registry';
 import { loadConfig } from '../src/config';
-import { SipGateway } from '../src/sip-gateway';
+import { InvalidCallStateError, SipGateway } from '../src/sip-gateway';
+import { SipDialRejectedError } from '../src/sipbridge-signaling';
 import type { SipbridgeSignaling, NativeDialog, SipResponse } from '../src/sipbridge-signaling';
 import type { GatewayHttpClient } from '../src/http-client';
 import { ControlHub } from '../src/control-hub';
@@ -169,7 +170,7 @@ test('native outbound parameters and cancellation remain bound to the initiating
                 }),
                 async cancel() {
                     cancellations++;
-                    reject(new Error('cancelled'));
+                    reject(new SipDialRejectedError(487, 'Request Terminated'));
                 }
             };
         }
@@ -181,7 +182,10 @@ test('native outbound parameters and cancellation remain bound to the initiating
         controlConnectionId: 'owner-a',
         outboundAttemptId: 'attempt'
     });
-    const failed = assert.rejects(attempt, /cancel/);
+    const failed = assert.rejects(
+        attempt,
+        (err: unknown) => err instanceof InvalidCallStateError && err.message === 'Outbound SIP call was cancelled'
+    );
     await assert.rejects(gateway.cancelOutbound('attempt', 'owner-b'), /another control connection/);
     await gateway.cancelOutbound('attempt', 'owner-a');
     await failed;
