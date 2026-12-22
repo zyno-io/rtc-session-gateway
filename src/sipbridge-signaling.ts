@@ -1165,9 +1165,7 @@ export class SipbridgeSignaling extends EventEmitter {
                 this.reservedContexts.delete(bootstrapId);
             };
             try {
-                const transport = /^sips:/i.test(params.requestUri)
-                    ? 'tls'
-                    : (/;transport=(tcp|udp|tls)(?:;|\?|$)/i.exec(params.requestUri)?.[1].toLowerCase() ?? 'udp');
+                const transport = outboundSipTransport(params.requestUri);
                 const headers = { ...params.headers };
                 if (params.callingNumber && !Object.keys(headers).some(name => name.toLowerCase() === 'from')) {
                     if (/[\r\n<>"\\]/.test(params.callingName ?? '') || !/^[+a-zA-Z0-9_.-]+$/.test(params.callingNumber))
@@ -1346,6 +1344,11 @@ const NATIVE_RESERVED_HEADERS = new Set([
 // Serialized budget (name, ": ", value, CRLF per header), leaving room under sipbridge's 64 KiB wire limit for routing/framing headers.
 const MAX_DIALOG_HEADER_BYTES = 16 * 1024;
 const MAX_DIALOG_HEADER_COUNT = 64;
+
+export function outboundSipTransport(requestUri: string) {
+    if (/^sips:/i.test(requestUri)) return 'tls';
+    return /;transport=(tcp|udp|tls)(?:;|\?|$)/i.exec(requestUri)?.[1].toLowerCase() ?? 'udp';
+}
 
 /**
  * Validates caller headers for a dialog request (BYE) exactly as sipbridge applies them: the shape checks of
