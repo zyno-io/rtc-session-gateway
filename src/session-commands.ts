@@ -1,6 +1,6 @@
 import { CallRegistry, snapshotCall } from './call-registry';
 import { GatewayDrainingError, GatewayLifecycle } from './gateway-lifecycle';
-import { NativeOperationError } from './sipbridge-signaling';
+import { NativeOperationError, SipDialRejectedError } from './sipbridge-signaling';
 import { CallNotFoundError, SipOperationConflictError, type SipAuthCredentials } from './sip-gateway';
 import type { GatewayController } from './http-server';
 import { InvalidHttpActionError, isValidTransferId, parseOptionalHeaders, TRANSFER_ID_ERROR } from './http-contract';
@@ -505,6 +505,12 @@ function optionalDirection(value: unknown) {
 }
 
 export function controlErrorForCommand(err: unknown) {
+    if (err instanceof SipDialRejectedError)
+        return {
+            code: 'SIP_REJECTED',
+            message: err.message,
+            details: { sipStatus: err.sipStatus, sipReason: err.sipReason }
+        };
     if (err instanceof NativeOperationError && (err.uncertain || err.unavailable))
         return {
             code: err.uncertain ? 'SIGNALING_UNKNOWN' : 'SIGNALING_UNAVAILABLE',

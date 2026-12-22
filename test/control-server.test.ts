@@ -14,6 +14,7 @@ import { loadConfig } from '../src/config';
 import { createHttpApp, GatewayController } from '../src/http-server';
 import { GatewayMediaController } from '../src/media-controller';
 import { SessionCommandHandler } from '../src/session-commands';
+import { SipDialRejectedError } from '../src/sipbridge-signaling';
 
 test('control websocket registers routes and supports gateway-initiated requests', async () => {
     const registry = new CallRegistry();
@@ -66,6 +67,47 @@ test('control websocket registers routes and supports gateway-initiated requests
 
         const response = await hub.request(route!.connectionId, 'sip.invite', { callId: 'call-1' });
         assert.deepEqual(response, { action: 'reject', status: 486, reason: 'Busy Here' });
+    } finally {
+        ws.close();
+        server.close();
+    }
+});
+
+test('outbound SIP rejection retains the carrier status and reason over the control websocket', async () => {
+    const registry = new CallRegistry();
+    const gateway: GatewayController = {
+        isConnected: true,
+        createOutbound: async () => {
+            throw new SipDialRejectedError(486, 'Busy Here');
+        },
+        reinvite: async () => ({ sdp: 'remote-sdp' }),
+        bye: async () => {}
+    };
+    const hub = new ControlHub(1_000);
+    const server = http.createServer(createHttpApp(registry, gateway));
+    new ControlServer(server, { CONTROL_WS_PATH: '/control' }, hub, new SessionCommandHandler(registry, gateway));
+    await listen(server);
+    const ws = new WebSocket(`ws://127.0.0.1:${(server.address() as net.AddressInfo).port}/control`);
+    const messages: any[] = [];
+    ws.on('message', data => messages.push(JSON.parse(data.toString())));
+    try {
+        await once(ws, 'open');
+        ws.send(
+            JSON.stringify({
+                type: 'request',
+                id: 'outbound-1',
+                method: 'sip.createOutbound',
+                params: { requestUri: 'sip:target@example.net', sdp: 'offer' }
+            })
+        );
+        await waitFor(() => messages.some(message => message.type === 'response' && message.id === 'outbound-1'));
+        const reply = messages.find(message => message.type === 'response' && message.id === 'outbound-1');
+        assert.equal(reply.ok, false);
+        assert.deepEqual(reply.error, {
+            code: 'SIP_REJECTED',
+            message: 'SIP 486 Busy Here',
+            details: { sipStatus: 486, sipReason: 'Busy Here' }
+        });
     } finally {
         ws.close();
         server.close();

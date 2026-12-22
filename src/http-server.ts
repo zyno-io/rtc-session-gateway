@@ -10,7 +10,7 @@ import { ControlServer } from './control-server';
 import { CallNotFoundError, SipGateway, InvalidCallStateError, type OutboundSipCallParams, type OutboundSipCallResult } from './sip-gateway';
 import { InvalidHttpActionError, parseOptionalHeaders } from './http-contract';
 import { BaseLogger } from './logger';
-import { NativeOperationError } from './sipbridge-signaling';
+import { NativeOperationError, SipDialRejectedError } from './sipbridge-signaling';
 import { GatewayDrainingError, GatewayLifecycle } from './gateway-lifecycle';
 import type { GatewayMediaController } from './media-controller';
 import { MediaBackendNotFoundError, MediaBackendUnavailableError } from './media-server-manager';
@@ -22,7 +22,7 @@ import {
     MediaUnavailableError
 } from './media-session-service';
 import { acceptsSipHost, getSipUser, matchRoute } from './routing';
-import { CommandNotImplementedError, CommandValidationError, SessionCommandHandler } from './session-commands';
+import { CommandNotImplementedError, CommandValidationError, controlErrorForCommand, SessionCommandHandler } from './session-commands';
 import type { SipFirewall } from './sip-firewall';
 import type { FirewallPublisher } from './firewall-publisher';
 import { bearerMatches } from './firewall-auth';
@@ -646,6 +646,11 @@ export function createHttpApp(
         }
         if (err instanceof MediaSessionNotFoundError || err instanceof MediaEndpointNotFoundError || err instanceof MediaBackendNotFoundError) {
             res.status(404).send({ error: err.message || 'Media resource not found' });
+            return;
+        }
+        if (err instanceof SipDialRejectedError) {
+            const rejection = controlErrorForCommand(err);
+            res.status(409).send({ error: err.message, code: rejection?.code, details: rejection?.details });
             return;
         }
         if (err instanceof InvalidCallStateError) {

@@ -1,5 +1,6 @@
 import {
     NativeOperationError,
+    SipDialRejectedError,
     dialogRequestHeaders,
     messageCarriesSdp,
     SipbridgeSignaling,
@@ -1482,7 +1483,22 @@ export class SipGateway {
                 void pending.attempt.cancel().catch(() => undefined);
             }
             if (pending.cancelRequested) this.logger.info(logContext, 'Outbound SIP dialog cancelled');
-            else this.logger.warn({ failure: 'signaling-or-owner-operation-failed', ...logContext }, 'Outbound SIP dialog failed');
+            else {
+                const nativeError = err instanceof NativeOperationError ? err : undefined;
+                this.logger.warn(
+                    {
+                        failure: 'signaling-or-owner-operation-failed',
+                        ...logContext,
+                        sipStatus: nativeError?.sipStatus || undefined,
+                        sipCallId: nativeError?.sipCallId
+                    },
+                    'Outbound SIP dialog failed'
+                );
+            }
+            if (err instanceof SipDialRejectedError) {
+                if (pending.cancelRequested && err.sipStatus === 487) throw new InvalidCallStateError('Outbound SIP call was cancelled');
+                throw err;
+            }
             if (err instanceof NativeOperationError && (err.uncertain || err.unavailable)) throw err;
             throw new InvalidCallStateError(errorMessage(err));
         } finally {

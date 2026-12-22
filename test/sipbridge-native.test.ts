@@ -96,6 +96,39 @@ test('native outbound origination, ACK, re-INVITE and BYE use the original nativ
     }
 });
 
+test('native outbound SIP rejection reaches the gateway caller with its status and reason', native, async () => {
+    const fixture = await nativeFixture();
+    const registry = new CallRegistry();
+    const ua = await scriptedUa();
+    const gateway = new SipGateway(loadConfig(fixture.tls), registry, {
+        async postJson() {
+            return {};
+        }
+    } as never);
+    try {
+        await gateway.start();
+        await until(() => gateway.isConnected);
+        const call = gateway.createOutbound({
+            requestUri: `sip:callee@127.0.0.1:${ua.port};transport=udp`,
+            sdp,
+            receiverUrl: 'https://owner.test/sip'
+        });
+        const rejected = assert.rejects(call, {
+            message: 'SIP 403 Rejected fixture response',
+            sipStatus: 403,
+            sipReason: 'Rejected fixture response'
+        });
+        await until(() => ua.count('INVITE') === 1);
+        ua.reply(ua.find('INVITE'), 403, 'Rejected fixture response');
+        await rejected;
+        assert.equal(registry.size, 0);
+    } finally {
+        await gateway.shutdown();
+        ua.close();
+        await fixture.close();
+    }
+});
+
 test('native outbound cancellation terminates the pending INVITE and releases application reservations', native, async () => {
     const { udpUas } = await import('./support/native-fixture');
     const fixture = await nativeFixture();
