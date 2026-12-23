@@ -222,6 +222,7 @@ async function fixture(
     options: {
         timeout?: number;
         sharedPeers?: boolean;
+        sharedMediaDnsAlias?: string;
         lifecycle?: GatewayLifecycle;
         firewall?: SipFirewall;
         centerAddress?: string;
@@ -357,7 +358,12 @@ async function fixture(
             SIP_ALLOWED_DOMAINS: ['gateway.example'],
             ROUTES: [],
             EVENT_HTTP_TIMEOUT_MS: 1000,
-            ...(options.sharedPeers ? { SIP_SHARED_MEDIA_HANDOFF_PEER_CIDRS: [addressRange('10.0.0.0/24')], RTC_ENDPOINTS_FILE: 'fixture' } : {})
+            ...(options.sharedPeers ? { SIP_SHARED_MEDIA_HANDOFF_PEER_CIDRS: [addressRange('10.0.0.0/24')] } : {}),
+            ...(options.sharedMediaDnsAlias
+                ? { RTPBRIDGE_DNS_ALIAS: options.sharedMediaDnsAlias }
+                : options.sharedPeers
+                  ? { RTC_ENDPOINTS_FILE: 'fixture' }
+                  : {})
         } as never,
         registry,
         {
@@ -4889,6 +4895,26 @@ test('a WS-owned call sip.bye is not delayed by an HTTP return owner return-fail
     assert.ok(eventNames(f).includes('sip.bye'), `sip.bye not delayed: ${JSON.stringify(eventNames(f))}`);
     gate.resolve();
     await settle(60);
+});
+
+test('shared handoff can move an endpoint discovered through the media DNS alias', async () => {
+    const f = await fixture({ sharedPeers: true, sharedMediaDnsAlias: 'media.example' });
+    f.delayDial(async () => {
+        const opened = f.opened[0] as { sdp: string; headers: Record<string, string> };
+        assert.equal(opened.sdp, HANDOFF_SDP);
+        const offer = readSharedOffer(opened.headers[HANDOFF_HEADER], f.params.requestUri);
+        assert.ok(offer);
+        assert.equal(offer.backendId, 'media-a');
+        f.center.remoteSdp = HANDOFF_SDP;
+        f.center.finalResponse = {
+            headers: [{ name: HANDOFF_HEADER, value: encodeHandoff('ready', [offer.nonce, offer.endpointId, 'center', 'talk-session']) }]
+        };
+    });
+
+    const transfer = await f.gateway.transfer({ ...f.params, proxy: 'sip:10.0.0.2:5070' }, 'app');
+
+    assert.equal(transfer.state, 'completed');
+    assert.deepEqual(f.log, ['stop-recording', 'move-to-talk', 'delete-media']);
 });
 
 test('shared handoff resumes the saved route and moves the same endpoint without renegotiating caller SDP', async () => {

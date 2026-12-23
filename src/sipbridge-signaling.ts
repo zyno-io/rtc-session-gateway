@@ -89,6 +89,14 @@ export class NativeOperationError extends Error {
         super(message);
     }
 }
+export class SipDialRejectedError extends NativeOperationError {
+    constructor(
+        status: number,
+        readonly sipReason: string
+    ) {
+        super(sipReason ? `SIP ${status} ${sipReason}` : `SIP ${status}`, false, false, status, false, true);
+    }
+}
 export interface IncomingSipRequest {
     method: string;
     uri: string;
@@ -157,6 +165,7 @@ interface Context {
      */
     answerIsSdp?: boolean;
     finalResponse?: SipMessage;
+    dialRejection?: SipDialRejectedError;
 }
 /** sipbridge's own rule for an SDP body: one Content-Type header whose media type is application/sdp (parameters allowed). */
 export function messageCarriesSdp(message: { body: Uint8Array; headers: { name: string; value: string }[] }) {
@@ -818,6 +827,16 @@ export class SipbridgeSignaling extends EventEmitter {
             // awaited, so isEnded never lags the snapshot.
             if (created && terminal) {
                 const reason = event.kind === DialogEvent_Kind.ENDED ? 'bye' : 'terminated';
+                if (event.kind === DialogEvent_Kind.FAILED) {
+                    const message = event.message;
+                    if (message && message.status >= 300 && message.status <= 699) {
+                        const sipReason = message.reason
+                            .replace(/\p{Cc}/gu, ' ')
+                            .trim()
+                            .slice(0, 256);
+                        state.dialRejection = new SipDialRejectedError(message.status, sipReason);
+                    }
+                }
                 if (state.endTimer) {
                     // Ended earlier by a command result: this event supplies the reason, announced exactly once.
                     clearTimeout(state.endTimer);
@@ -827,7 +846,7 @@ export class SipbridgeSignaling extends EventEmitter {
                     state.ended = true;
                     state.retiredAt = Date.now();
                     this.trimTombstones();
-                    state.deferred?.reject(new NativeOperationError(event.error || 'SIP call ended'));
+                    state.deferred?.reject(state.dialRejection ?? new NativeOperationError(event.error || 'SIP call ended'));
                     state.dialog?.emit('ended', reason);
                     if (state.credentials) this.credentials.delete(state.credentials.id);
                 }
@@ -1211,14 +1230,13 @@ export class SipbridgeSignaling extends EventEmitter {
                         }
                     }
                 }
-                if (state.ended) throw new NativeOperationError('Outbound call ended');
+                if (state.ended) throw state.dialRejection ?? new NativeOperationError('Outbound call ended');
                 // An answer first seen from a snapshot waits for the answered event, which classifies its body; the setup
                 // deadline below bounds that wait.
                 if (state.snapshot.answered && state.answerIsSdp !== undefined) {
                     state.dialog ??= new NativeDialog(state, this);
                     return state.dialog;
                 }
-                if (state.ended) throw new NativeOperationError('Outbound call ended');
                 state.deferred ??= Promise.withResolvers<NativeDialog>();
                 const timer = setTimeout(() => state!.deferred?.reject(new NativeOperationError('Outbound setup deadline', true)), 40000);
                 try {

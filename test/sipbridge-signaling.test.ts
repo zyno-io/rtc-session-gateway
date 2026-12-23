@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { messageCarriesSdp, NativeDialog, NativeOperationError, SipbridgeSignaling } from '../src/sipbridge-signaling';
+import { messageCarriesSdp, NativeDialog, NativeOperationError, SipbridgeSignaling, SipDialRejectedError } from '../src/sipbridge-signaling';
 import { ContextSnapshot, DialogEvent_Kind, SipMessage } from '../src/sipbridge/generated/sipbridge-control';
 
 const authority = { service: 's', generation: 'g', primaryId: 'p', schemaVersion: 1 };
@@ -215,6 +215,43 @@ function openHarness(resultSnapshot: (h: ReturnType<typeof harness>) => any, cer
     };
     return { h, commands };
 }
+
+test('preserves SIP rejection status and reason whether the final event arrives before or after OpenUac returns', async () => {
+    for (const [beforeOpen, status, reason] of [
+        [true, 404, 'Number Not Found'],
+        [false, 603, 'Decline']
+    ] as const) {
+        const { h } = openHarness(current => current.snapshot('O'));
+        try {
+            const peer = h.signaling.peers.get('sb');
+            const failure = h.event('O', 'failed', DialogEvent_Kind.FAILED);
+            Object.assign(failure.payload.dialogEvent, {
+                snapshot: h.snapshot('O', true),
+                message: SipMessage.fromJSON({ status, reason })
+            });
+            const open = h.client.request;
+            if (beforeOpen) {
+                h.client.request = async (command: unknown) => {
+                    await h.signaling.receive(peer, h.client, failure);
+                    return open(command);
+                };
+            }
+            const attempt = h.signaling.openDialog({ requestUri: 'sip:x@y.example', sdp: '' });
+            if (!beforeOpen) {
+                await new Promise(resolve => setImmediate(resolve));
+                await h.signaling.receive(peer, h.client, failure);
+            }
+            await assert.rejects(attempt.completed, (err: unknown) => {
+                assert.ok(err instanceof SipDialRejectedError);
+                assert.equal(err.sipStatus, status);
+                assert.equal(err.sipReason, reason);
+                return true;
+            });
+        } finally {
+            h.signaling.stopped = true;
+        }
+    }
+});
 
 const answeredEvent = (h: ReturnType<typeof harness>, id: string, correlationId: string, contentType: string, answered = true) => ({
     correlationId,

@@ -1,5 +1,6 @@
 import {
     NativeOperationError,
+    SipDialRejectedError,
     dialogRequestHeaders,
     messageCarriesSdp,
     SipbridgeSignaling,
@@ -958,7 +959,7 @@ export class SipGateway {
                 !media.hasHandoffEndpoint ||
                 !media.adoptHandoffEndpoint ||
                 !media.releaseMovedHandoffEndpoint ||
-                !this.config.RTC_ENDPOINTS_FILE ||
+                !(this.config.RTC_ENDPOINTS_FILE || this.config.RTPBRIDGE_DNS_ALIAS) ||
                 !backendId ||
                 !sourceEndpointId ||
                 !sipTarget(params.requestUri)
@@ -1482,7 +1483,10 @@ export class SipGateway {
                 void pending.attempt.cancel().catch(() => undefined);
             }
             if (pending.cancelRequested) this.logger.info(logContext, 'Outbound SIP dialog cancelled');
+            else if (err instanceof SipDialRejectedError)
+                this.logger.warn({ ...logContext, sipStatus: err.sipStatus }, 'Outbound SIP dialog rejected');
             else this.logger.warn({ failure: 'signaling-or-owner-operation-failed', ...logContext }, 'Outbound SIP dialog failed');
+            if (err instanceof SipDialRejectedError) throw err;
             if (err instanceof NativeOperationError && (err.uncertain || err.unavailable)) throw err;
             throw new InvalidCallStateError(errorMessage(err));
         } finally {
